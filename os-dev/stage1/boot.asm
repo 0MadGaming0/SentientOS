@@ -99,7 +99,6 @@ load_stage2:
     add ax, 31
     mov cx, 1
     call read_sectors
-    add bx, 512
     pop ax
 
     ; Compute FAT12 entry offset: cluster + (cluster / 2)
