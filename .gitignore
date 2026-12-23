@@ -8,3 +8,5 @@ venv/
 sentientos.db
 .DS_Store
 Thumbs.db
+os-dev/build/
+os-dev/stage2/build/
