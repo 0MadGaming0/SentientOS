@@ -6,7 +6,7 @@ BUILD = build
 CFLAGS = -m32 -ffreestanding -nostdlib -fno-pic -fno-pie -fno-stack-protector -O2 -Wall -Wextra
 LDFLAGS = -m elf_i386 -T linker.ld --oformat binary
 
-OBJS = $(BUILD)/entry.o $(BUILD)/idt_asm.o $(BUILD)/main.o $(BUILD)/io.o $(BUILD)/idt.o $(BUILD)/mem.o $(BUILD)/heap.o $(BUILD)/shell.o
+OBJS = $(BUILD)/entry.o $(BUILD)/idt_asm.o $(BUILD)/main.o $(BUILD)/io.o $(BUILD)/idt.o $(BUILD)/mem.o $(BUILD)/heap.o $(BUILD)/policy.o $(BUILD)/shell.o
 
 all: $(BUILD)/stage2.bin
 
@@ -34,7 +34,10 @@ $(BUILD)/mem.o: mem.c mem.h | $(BUILD)
 $(BUILD)/heap.o: heap.c heap.h mem.h | $(BUILD)
 	$(CC) $(CFLAGS) -c heap.c -o $(BUILD)/heap.o
 
-$(BUILD)/shell.o: shell.c shell.h io.h idt.h mem.h heap.h | $(BUILD)
+$(BUILD)/policy.o: policy.c policy.h io.h idt.h | $(BUILD)
+	$(CC) $(CFLAGS) -c policy.c -o $(BUILD)/policy.o
+
+$(BUILD)/shell.o: shell.c shell.h io.h idt.h mem.h heap.h policy.h | $(BUILD)
 	$(CC) $(CFLAGS) -c shell.c -o $(BUILD)/shell.o
 
 $(BUILD)/stage2.bin: $(OBJS) linker.ld | $(BUILD)
