@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# run.sh - Launch SentientOS dashboard
-# Usage: bash run.sh
+# run.sh - Launch SentientOS JARVIS daemon/CLI runtime
+# Usage: bash run.sh [cli args...]
 
 set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,10 +12,4 @@ if [ -f ".venv/bin/activate" ]; then
     source .venv/bin/activate
 fi
 
-echo "=================================================="
-echo "  Starting SentientOS Autonomous AI Dashboard..."
-echo "  Open in Windows Browser: http://localhost:8501"
-echo "=================================================="
-echo ""
-
-python3 -m streamlit run app.py --server.headless true
+exec python3 -m sentientos.cli "$@"
