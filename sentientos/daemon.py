@@ -23,23 +23,75 @@ from sentientos.bridge import encode_com1_frame, make_frame, sha256_hex, verify_
 from sentientos.lifecycle import run_closed_loop
 from sentientos.llm_router import LLMRouter
 from sentientos.memory import GovernedMemory
+from sentientos.planner import _detect_external_destination, extract_delete_dir_targets
 
-_DELETE_RE = re.compile(r"^(?:delete|remove|rm)\s+(?:file\s+)?(.+?)\s*$", re.I)
+_DELETE_RE = re.compile(r"^(?:delete|remove|rm)\s+(?:(file)\s+)?(.+?)\s*$", re.I)
+_DELETE_DIR_RE = re.compile(
+    r"^(?:please\s+)?(?:rmdir|remove\s+(?:the\s+)?(?:empty\s+)?(?:folders?|directories?|dirs?)\b|"
+    r"(?:delete|remove|rm)\s+(?!file\b).+\b(?:folders?|directories?|dirs?)\b|"
+    r"(?:delete|remove|rm)\s+(?:the\s+)?(?:empty\s+)?(?:folders?|directories?|dirs?)\b)",
+    re.I,
+)
 _FOLDER_RE = re.compile(r"^(?:open|access|list)\s+(?:folder|dir|directory)\s+(.+?)\s*$", re.I)
 
 
-def parse_privileged_command(goal_text: str) -> Optional[Dict[str, Any]]:
-    """Detect HIGH-risk privileged operations (delete_file / folder_access)."""
+def _looks_like_workspace_dir(raw_path: str) -> bool:
+    """Best-effort check whether an untyped delete target refers to a directory."""
+    if not raw_path or any(c in raw_path for c in ("\0", "\\")) or raw_path.startswith("/"):
+        return False
+    if ".." in raw_path.split("/"):
+        return False
+    try:
+        target = security.WORKSPACE_ROOT.resolve() / raw_path
+        return target.is_dir() or (target.is_symlink() and target.resolve().is_dir())
+    except OSError:
+        return False
+
+
+def parse_privileged_commands(goal_text: str) -> List[Dict[str, Any]]:
+    """Detect one or more HIGH-risk privileged operations (delete_dir / delete_file / folder_access)."""
     text = goal_text.strip()
+    if _DELETE_DIR_RE.match(text):
+        ext_dest = _detect_external_destination(text)
+        if ext_dest is not None:
+            return [{
+                "tool": "delete_dir",
+                "params": {"path": ""},
+                "risk": "HIGH",
+                "error": f"Unsupported destination '{ext_dest}': deletion is restricted to the workspace.",
+            }]
+        targets = extract_delete_dir_targets(text)
+        if not targets:
+            return [{
+                "tool": "delete_dir",
+                "params": {"path": ""},
+                "risk": "HIGH",
+                "error": "Please specify one or more directory names to delete.",
+            }]
+        return [
+            {"tool": "delete_dir", "params": {"path": target}, "risk": "HIGH"}
+            for target in targets
+        ]
+
     m_del = _DELETE_RE.match(text)
     if m_del:
-        raw_path = m_del.group(1).strip().strip("'\"")
-        return {"tool": "delete_file", "params": {"path": raw_path}, "risk": "HIGH"}
+        explicit_file = m_del.group(1) is not None
+        raw_path = m_del.group(2).strip().strip("'\"")
+        if not explicit_file and _looks_like_workspace_dir(raw_path):
+            return [{"tool": "delete_dir", "params": {"path": raw_path}, "risk": "HIGH"}]
+        return [{"tool": "delete_file", "params": {"path": raw_path}, "risk": "HIGH"}]
+
     m_dir = _FOLDER_RE.match(text)
     if m_dir:
         raw_path = m_dir.group(1).strip().strip("'\"")
-        return {"tool": "folder_access", "params": {"path": raw_path}, "risk": "HIGH"}
-    return None
+        return [{"tool": "folder_access", "params": {"path": raw_path}, "risk": "HIGH"}]
+    return []
+
+
+def parse_privileged_command(goal_text: str) -> Optional[Dict[str, Any]]:
+    """Detect a single HIGH-risk privileged operation (backward-compatible)."""
+    cmds = parse_privileged_commands(goal_text)
+    return cmds[0] if cmds else None
 
 
 class JarvisDaemon:
@@ -100,15 +152,14 @@ class JarvisDaemon:
             },
         )
 
-        # Privileged HIGH-risk path: delete_file / folder_access
-        priv = parse_privileged_command(goal_text)
-        if priv is not None:
-            return self._handle_privileged_goal(
+        # Privileged HIGH-risk path: delete_dir / delete_file / folder_access
+        priv_cmds = parse_privileged_commands(goal_text)
+        if priv_cmds:
+            return self._handle_privileged_goals(
                 goal_id=goal_id,
                 goal_hash=goal_hash,
                 goal_text=goal_text,
-                tool=priv["tool"],
-                params=priv["params"],
+                commands=priv_cmds,
                 approver=approver,
                 evaluator=evaluator,
                 max_retries=max_retries,
@@ -119,28 +170,44 @@ class JarvisDaemon:
             # Interactive/deferred mode: propose without auto-approving mutations
             prop = self.orchestrator.propose_goal(goal_text, session_id=session_id)
             if prop["status"] == "pending_approval":
-                proposal = prop["proposals"][0]
-                ticket = proposal["ticket"]
-                step = proposal["step"]
-                self._pending[ticket.ticket_id] = {
-                    "goal_id": goal_id,
-                    "goal_hash": goal_hash,
-                    "goal_text": goal_text,
-                    "tool": step.tool,
-                    "params": dict(step.params),
-                    "worker": self.orchestrator.writer.name,
-                    "ticket": ticket,
-                    "diff_preview": proposal["diff_preview"],
-                }
-                self._emit_ticket_proposal(ticket)
+                pending_items: List[Dict[str, Any]] = []
+                for proposal in prop["proposals"]:
+                    ticket = proposal["ticket"]
+                    step = proposal["step"]
+                    self._pending[ticket.ticket_id] = {
+                        "goal_id": goal_id,
+                        "goal_hash": goal_hash,
+                        "goal_text": goal_text,
+                        "tool": step.tool,
+                        "params": dict(step.params),
+                        "worker": self.orchestrator.writer.name,
+                        "ticket": ticket,
+                        "diff_preview": proposal["diff_preview"],
+                    }
+                    self._emit_ticket_proposal(ticket)
+                    rel_target = step.params.get("path") or step.params.get("dst") or ""
+                    canon_scope = (
+                        str((security.WORKSPACE_ROOT.resolve() / rel_target).resolve())
+                        if rel_target and not str(rel_target).startswith(("/", "\\")) and ".." not in str(rel_target)
+                        else f"workspace ({rel_target or 'root'})"
+                    )
+                    pending_items.append({
+                        "ticket_id": ticket.ticket_id,
+                        "risk": ticket.risk,
+                        "tool": step.tool,
+                        "scope": canon_scope,
+                        "diff_preview": proposal["diff_preview"],
+                    })
+                first = pending_items[0]
                 self.memory.put("task_state", goal_id, "pending_approval")
                 return {
                     "goal_id": goal_id,
                     "status": "pending_approval",
-                    "ticket_id": ticket.ticket_id,
-                    "risk": ticket.risk,
-                    "tool": step.tool,
-                    "diff_preview": proposal["diff_preview"],
+                    "ticket_id": first["ticket_id"],
+                    "risk": first["risk"],
+                    "tool": first["tool"],
+                    "diff_preview": first["diff_preview"],
+                    "pending_tickets": pending_items,
                 }
             self.memory.put("task_state", goal_id, prop["status"])
             self.memory.put("episodic", goal_id, {"goal": goal_text, "status": prop["status"]})
@@ -158,6 +225,197 @@ class JarvisDaemon:
         )
         return result
 
+    def _precheck_privileged(self, tool: str, params: Dict[str, Any]) -> Optional[str]:
+        """Fail invalid directory deletion targets before execution."""
+        if tool == "delete_dir":
+            try:
+                security.validate_delete_dir(
+                    params.get("path", ""),
+                    require_exists=True,
+                    require_empty=True,
+                )
+            except security.SecurityError as exc:
+                return str(exc)
+        return None
+
+    def _canon_scope(self, tool: str, params: Dict[str, Any]) -> str:
+        rel = str(params.get("path") or params.get("dst") or "")
+        if rel and not rel.startswith(("/", "\\")) and ".." not in rel.split("/"):
+            return str((security.WORKSPACE_ROOT.resolve() / rel).resolve())
+        return f"workspace ({rel or tool})"
+
+    def _handle_privileged_goals(
+        self,
+        goal_id: str,
+        goal_hash: str,
+        goal_text: str,
+        commands: List[Dict[str, Any]],
+        approver: Optional[Callable[[Any], bool]],
+        evaluator: Optional[Callable[[Dict[str, Any]], bool]],
+        max_retries: int,
+    ) -> Dict[str, Any]:
+        worker = self.orchestrator.writer.name
+        multi = len(commands) > 1
+        pending_items: List[Dict[str, Any]] = []
+        rejected_items: List[Dict[str, Any]] = []
+        tickets_to_run: List[tuple[Dict[str, Any], Any]] = []
+
+        for cmd in commands:
+            tool = cmd["tool"]
+            params = dict(cmd["params"])
+            err = cmd.get("error") or self._precheck_privileged(tool, params)
+            if err:
+                self.orchestrator.auditor.record("exec_denied", worker, f"{tool}({params}): {err}", risk="HIGH")
+                rejected_items.append({
+                    "tool": tool,
+                    "params": params,
+                    "status": "denied",
+                    "error": err,
+                })
+                continue
+
+            ticket = self.orchestrator.tickets.propose(
+                goal_hash=goal_hash,
+                worker=worker,
+                tool=tool,
+                params=params,
+                risk="HIGH",
+            )
+            self._emit_ticket_proposal(ticket)
+            self.orchestrator.auditor.record("ticket_proposed", worker, ticket.ticket_id, risk="HIGH")
+            scope = self._canon_scope(tool, params)
+            preview = f"HIGH-RISK {tool}: {scope}"
+            if tool == "delete_dir":
+                preview += " (empty directory only)"
+            self._pending[ticket.ticket_id] = {
+                "goal_id": goal_id,
+                "goal_hash": goal_hash,
+                "goal_text": goal_text,
+                "tool": tool,
+                "params": params,
+                "worker": worker,
+                "ticket": ticket,
+                "diff_preview": preview,
+            }
+            pending_items.append({
+                "ticket_id": ticket.ticket_id,
+                "risk": "HIGH",
+                "tool": tool,
+                "params": params,
+                "scope": scope,
+                "diff_preview": preview,
+            })
+            tickets_to_run.append((cmd, ticket))
+
+        if not pending_items:
+            first_rej = rejected_items[0]
+            self.memory.put("task_state", goal_id, "denied")
+            if not multi:
+                return {
+                    "goal_id": goal_id,
+                    "status": "denied",
+                    "risk": "HIGH",
+                    "tool": first_rej["tool"],
+                    "params": first_rej["params"],
+                    "error": first_rej["error"],
+                }
+            return {
+                "goal_id": goal_id,
+                "status": "denied",
+                "error": "; ".join(r["error"] for r in rejected_items),
+                "results": rejected_items,
+                "succeeded": 0,
+                "failed": len(rejected_items),
+                "denied": len(rejected_items),
+                "total": len(commands),
+            }
+
+        self.memory.put("task_state", goal_id, "pending_approval")
+        if approver is None:
+            first = pending_items[0]
+            out: Dict[str, Any] = {
+                "goal_id": goal_id,
+                "status": "pending_approval",
+                "ticket_id": first["ticket_id"],
+                "risk": "HIGH",
+                "tool": first["tool"],
+                "params": dict(first["params"]),
+                "scope": first["scope"],
+                "diff_preview": first["diff_preview"],
+                "pending_tickets": pending_items,
+            }
+            if rejected_items:
+                out["rejected_tasks"] = rejected_items
+            return out
+
+        if not multi:
+            cmd, ticket = tickets_to_run[0]
+            if not bool(approver(ticket)):
+                self.deny(ticket.ticket_id, actor="policy", reason="not_approved")
+                return {
+                    "goal_id": goal_id,
+                    "status": "denied",
+                    "ticket_id": ticket.ticket_id,
+                    "risk": "HIGH",
+                    "tool": cmd["tool"],
+                }
+            self.approve(ticket.ticket_id, actor="human", reason="approved")
+            return self.exec_pending(ticket.ticket_id, evaluator=evaluator, max_retries=max_retries)
+
+        results: List[Dict[str, Any]] = list(rejected_items)
+        for cmd, ticket in tickets_to_run:
+            if not bool(approver(ticket)):
+                self.deny(ticket.ticket_id, actor="policy", reason="not_approved")
+                results.append({
+                    "ticket_id": ticket.ticket_id,
+                    "tool": cmd["tool"],
+                    "params": dict(cmd["params"]),
+                    "status": "denied",
+                    "error": "Approval denied by user.",
+                })
+                continue
+            self.approve(ticket.ticket_id, actor="human", reason="approved")
+            exec_res = self.exec_pending(ticket.ticket_id, evaluator=evaluator, max_retries=max_retries)
+            err_msg = None
+            inner = exec_res.get("result")
+            if exec_res.get("status") != "done" and isinstance(inner, dict):
+                err_msg = inner.get("error") or (
+                    inner.get("result", {}).get("error") if isinstance(inner.get("result"), dict) else None
+                )
+            results.append({
+                "ticket_id": ticket.ticket_id,
+                "tool": cmd["tool"],
+                "params": dict(cmd["params"]),
+                "status": exec_res.get("status", "failed"),
+                "result": exec_res,
+                "error": err_msg,
+            })
+
+        succeeded = sum(1 for r in results if r["status"] == "done")
+        denied = sum(1 for r in results if r["status"] == "denied")
+        failed = len(results) - succeeded
+        if succeeded == len(results):
+            agg_status = "done"
+        elif succeeded > 0:
+            agg_status = "partial"
+        elif denied == len(results):
+            agg_status = "denied"
+        else:
+            agg_status = "failed"
+
+        self.memory.put("task_state", goal_id, agg_status)
+        errors = [r["error"] for r in results if r.get("error")]
+        return {
+            "goal_id": goal_id,
+            "status": agg_status,
+            "results": results,
+            "succeeded": succeeded,
+            "failed": failed,
+            "denied": denied,
+            "total": len(results),
+            "error": "; ".join(errors) if errors else None,
+        }
+
     def _handle_privileged_goal(
         self,
         goal_id: str,
@@ -169,50 +427,15 @@ class JarvisDaemon:
         evaluator: Optional[Callable[[Dict[str, Any]], bool]],
         max_retries: int,
     ) -> Dict[str, Any]:
-        worker = self.orchestrator.writer.name
-        ticket = self.orchestrator.tickets.propose(
+        return self._handle_privileged_goals(
+            goal_id=goal_id,
             goal_hash=goal_hash,
-            worker=worker,
-            tool=tool,
-            params=params,
-            risk="HIGH",
+            goal_text=goal_text,
+            commands=[{"tool": tool, "params": params, "risk": "HIGH"}],
+            approver=approver,
+            evaluator=evaluator,
+            max_retries=max_retries,
         )
-        self._emit_ticket_proposal(ticket)
-        self.orchestrator.auditor.record("ticket_proposed", worker, ticket.ticket_id, risk="HIGH")
-        self._pending[ticket.ticket_id] = {
-            "goal_id": goal_id,
-            "goal_hash": goal_hash,
-            "goal_text": goal_text,
-            "tool": tool,
-            "params": dict(params),
-            "worker": worker,
-            "ticket": ticket,
-            "diff_preview": f"HIGH-RISK {tool}: {params}",
-        }
-        self.memory.put("task_state", goal_id, "pending_approval")
-
-        if approver is None:
-            return {
-                "goal_id": goal_id,
-                "status": "pending_approval",
-                "ticket_id": ticket.ticket_id,
-                "risk": "HIGH",
-                "tool": tool,
-                "params": dict(params),
-            }
-
-        if not bool(approver(ticket)):
-            self.deny(ticket.ticket_id, actor="policy", reason="not_approved")
-            return {
-                "goal_id": goal_id,
-                "status": "denied",
-                "ticket_id": ticket.ticket_id,
-                "risk": "HIGH",
-                "tool": tool,
-            }
-
-        self.approve(ticket.ticket_id, actor="human", reason="approved")
-        return self.exec_pending(ticket.ticket_id, evaluator=evaluator, max_retries=max_retries)
 
     def approve(self, ticket_id: str, actor: str = "human", reason: str = "approved") -> Dict[str, Any]:
         t = self.orchestrator.tickets.approve(ticket_id, actor=actor, reason=reason)
@@ -256,6 +479,33 @@ class JarvisDaemon:
             return {"status": "denied", "error": str(exc), "rollback_applied": False}
 
         rel_path = params.get("path", "")
+        if tool == "delete_dir":
+            try:
+                resolved = security.validate_delete_dir(rel_path, require_exists=True, require_empty=True)
+            except security.SecurityError as exc:
+                self.orchestrator.auditor.record("exec_denied", worker, f"{ticket_id}: {exc}", risk="HIGH")
+                return {"status": "denied", "error": str(exc), "rollback_applied": False}
+
+            try:
+                resolved.rmdir()
+            except OSError as exc:
+                res = {"success": False, "data": None, "error": f"OS error deleting '{rel_path}': {exc}"}
+                self.orchestrator.auditor.record("exec_failed", worker, ticket_id, risk="HIGH")
+                return {"status": "error", "result": res, "rollback_applied": False}
+
+            if resolved.exists():
+                res = {"success": False, "data": None, "error": f"Verification failed: directory still exists: '{rel_path}'"}
+                self.orchestrator.auditor.record("exec_failed", worker, ticket_id, risk="HIGH")
+                return {"status": "error", "result": res, "rollback_applied": False}
+
+            res = {"success": True, "data": {"path": rel_path, "deleted": True}, "error": None}
+            ok = True if evaluator is None else bool(evaluator(res))
+            if not ok:
+                self.orchestrator.auditor.record("exec_rolled_back", worker, ticket_id, risk="HIGH")
+                return {"status": "rolled_back", "result": res, "rollback_applied": False}
+            self.orchestrator.auditor.record("exec_ok", worker, ticket_id, risk="HIGH")
+            return {"status": "ok", "result": res, "rollback_applied": False}
+
         if tool == "delete_file":
             try:
                 resolved = security._resolve_safe(rel_path, check_extension=True, for_write=True)
@@ -321,7 +571,7 @@ class JarvisDaemon:
         tool = entry["tool"]
         params = entry["params"]
         worker = entry["worker"]
-        is_privileged = tool in ("delete_file", "folder_access")
+        is_privileged = tool in ("delete_file", "delete_dir", "folder_access")
 
         attempts = 0
         last_exec: Dict[str, Any] = {}
@@ -366,6 +616,12 @@ class JarvisDaemon:
 
         self._pending.pop(ticket_id, None)
         final_status = "done" if last_exec.get("status") == "ok" else last_exec.get("status", "failed")
+        raw_result = last_exec.get("result", last_exec.get("error", ""))
+        hashable_result = (
+            {k: v for k, v in raw_result.items() if k != "snapshot"}
+            if isinstance(raw_result, dict)
+            else raw_result
+        )
         self._emit_frame(
             "exec_result",
             {
@@ -374,7 +630,7 @@ class JarvisDaemon:
                 "worker": worker,
                 "tool": tool,
                 "status": "ok" if final_status == "done" else ("denied" if final_status == "denied" else ("rolled_back" if final_status == "rolled_back" else "error")),
-                "output_hash": sha256_hex(last_exec.get("result", last_exec.get("error", ""))),
+                "output_hash": sha256_hex(hashable_result),
                 "rollback_applied": bool(last_exec.get("rollback_applied", False)),
             },
         )

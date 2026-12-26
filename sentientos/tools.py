@@ -2,10 +2,12 @@
 tools.py  -  Restricted workspace tools for SentientOS.
 """
 from pathlib import Path
+from sentientos import security
 from sentientos.security import (
     SecurityError,
     WORKSPACE_ROOT,
     ALLOWED_EXTENSIONS,
+    MAX_FILE_SIZE,
     validate_list_workspace,
     validate_read_file,
     validate_create_file,
@@ -20,6 +22,29 @@ def _ok(data) -> dict:
 
 def _err(msg: str) -> dict:
     return {"success": False, "data": None, "error": msg}
+
+
+def _validate_scope_dir(relative_path: str) -> Path:
+    """Validate a directory path stays strictly inside WORKSPACE_ROOT."""
+    if not isinstance(relative_path, str) or not relative_path.strip():
+        raise SecurityError("Directory path must be a non-empty string.")
+    if "\0" in relative_path or "\\" in relative_path:
+        raise SecurityError(f"Disallowed characters in directory path: '{relative_path}'")
+    if relative_path.startswith(("/", "//")) or (len(relative_path) >= 2 and relative_path[1] == ":"):
+        raise SecurityError(f"Absolute or drive paths are not allowed: '{relative_path}'")
+    parts = [p for p in relative_path.split("/") if p]
+    if any(p == ".." for p in parts):
+        raise SecurityError(f"Path traversal is not allowed: '{relative_path}'")
+    ws_root = security.WORKSPACE_ROOT.resolve()
+    target = ws_root.joinpath(*parts)
+    if target.is_symlink():
+        raise SecurityError(f"Symlink directories are not allowed: '{relative_path}'")
+    resolved = target.resolve()
+    try:
+        resolved.relative_to(ws_root)
+    except ValueError:
+        raise SecurityError(f"Directory escapes the workspace sandbox: '{relative_path}'")
+    return resolved
 
 
 def tool_list_workspace() -> dict:
@@ -72,3 +97,137 @@ def get_workspace_summary() -> dict:
         return {"exists": True, "file_count": len(files), "total_bytes": total}
     except OSError:
         return {"exists": False, "file_count": 0, "total_bytes": 0}
+
+
+def tool_patch_file(relative_path: str, old_text: str, new_text: str) -> dict:
+    """Replace an exact substring in an allowed workspace file (fail-closed)."""
+    if not old_text:
+        return _err("Patch error: old_text must be non-empty.")
+    try:
+        current = safe_read_file(relative_path)
+        if old_text not in current:
+            return _err(f"Patch error: target text not found in '{relative_path}'.")
+        updated = current.replace(old_text, new_text, 1)
+        if len(updated.encode("utf-8")) > MAX_FILE_SIZE:
+            return _err(f"Security violation: patched content exceeds size limit ({MAX_FILE_SIZE} bytes).")
+        bytes_written = safe_create_file(relative_path, updated)
+        return _ok({"path": relative_path, "bytes_written": bytes_written, "patched": True})
+    except SecurityError as exc:
+        return _err(f"Security violation: {exc}")
+    except OSError as exc:
+        return _err(f"OS error: {exc}")
+
+
+def tool_delete_file(relative_path: str) -> dict:
+    """Delete an allowed regular file inside the workspace sandbox."""
+    try:
+        resolved = security._resolve_safe(relative_path, check_extension=True, for_write=True)
+        if not resolved.exists() or not resolved.is_file():
+            return _err(f"File not found: '{relative_path}'")
+        resolved.unlink()
+        return _ok({"path": relative_path, "deleted": True})
+    except SecurityError as exc:
+        return _err(f"Security violation: {exc}")
+    except OSError as exc:
+        return _err(f"OS error: {exc}")
+
+
+def tool_delete_dir(relative_path: str) -> dict:
+    """Delete an empty directory strictly inside WORKSPACE_ROOT (never recursive)."""
+    try:
+        resolved = security.validate_delete_dir(relative_path, require_exists=True, require_empty=True)
+        resolved.rmdir()
+        if resolved.exists():
+            return _err(f"Verification failed: directory still exists: '{relative_path}'")
+        return _ok({"path": relative_path, "deleted": True})
+    except SecurityError as exc:
+        return _err(f"Security violation: {exc}")
+    except OSError as exc:
+        return _err(f"OS error: {exc}")
+
+
+def tool_mkdir_scope(relative_path: str) -> dict:
+    """Create a scoped subdirectory strictly inside WORKSPACE_ROOT."""
+    try:
+        resolved = _validate_scope_dir(relative_path)
+        resolved.mkdir(parents=True, exist_ok=True)
+        return _ok({"path": relative_path, "created": True})
+    except SecurityError as exc:
+        return _err(f"Security violation: {exc}")
+    except OSError as exc:
+        return _err(f"OS error: {exc}")
+
+
+def tool_search_text(query: str, max_results: int = 20) -> dict:
+    """Read-only substring search across allowed workspace text files."""
+    if not isinstance(query, str) or not query.strip():
+        return _err("Search query must be a non-empty string.")
+    needle = query.lower()
+    matches = []
+    try:
+        workspace = validate_list_workspace()
+        for p in sorted(workspace.rglob("*")):
+            if len(matches) >= max_results:
+                break
+            if not p.is_file() or p.is_symlink() or p.suffix.lower() not in ALLOWED_EXTENSIONS:
+                continue
+            rel = p.relative_to(workspace).as_posix()
+            try:
+                content = safe_read_file(rel)
+            except SecurityError:
+                continue
+            for lineno, line in enumerate(content.splitlines(), start=1):
+                if needle in line.lower():
+                    matches.append({"path": rel, "line": lineno, "text": line[:200]})
+                    if len(matches) >= max_results:
+                        break
+        return _ok({"query": query, "matches": matches, "count": len(matches)})
+    except SecurityError as exc:
+        return _err(f"Security violation: {exc}")
+    except OSError as exc:
+        return _err(f"OS error: {exc}")
+
+
+def tool_summarize_workspace() -> dict:
+    """Read-only summary of allowed workspace files grouped by extension."""
+    try:
+        workspace = validate_list_workspace()
+        by_ext: dict = {}
+        files = []
+        total_bytes = 0
+        for p in sorted(workspace.rglob("*")):
+            if p.is_file() and not p.is_symlink() and p.suffix.lower() in ALLOWED_EXTENSIONS:
+                size = p.stat().st_size
+                ext = p.suffix.lower()
+                by_ext[ext] = by_ext.get(ext, 0) + 1
+                total_bytes += size
+                files.append(p.relative_to(workspace).as_posix())
+        return _ok({
+            "exists": True,
+            "file_count": len(files),
+            "total_bytes": total_bytes,
+            "by_extension": by_ext,
+            "files": files,
+        })
+    except SecurityError as exc:
+        return _err(f"Security violation: {exc}")
+    except OSError as exc:
+        return _err(f"OS error: {exc}")
+
+
+def tool_move_file(src: str, dst: str, overwrite: bool = False) -> dict:
+    """Move an allowed workspace file strictly inside WORKSPACE_ROOT without silent overwrite."""
+    try:
+        src_resolved = security._resolve_safe(src, check_extension=True, for_write=True)
+        if not src_resolved.exists() or not src_resolved.is_file():
+            return _err(f"Source file not found: '{src}'")
+        dst_resolved = security._resolve_safe(dst, check_extension=True, for_write=True)
+        if dst_resolved.exists() and not overwrite:
+            return _err(f"Destination already exists (overwrite blocked): '{dst}'")
+        dst_resolved.parent.mkdir(parents=True, exist_ok=True)
+        src_resolved.replace(dst_resolved)
+        return _ok({"src": src, "dst": dst, "moved": True})
+    except SecurityError as exc:
+        return _err(f"Security violation: {exc}")
+    except OSError as exc:
+        return _err(f"OS error: {exc}")

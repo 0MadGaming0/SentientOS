@@ -22,7 +22,18 @@ from sentientos import security
 from sentientos.bridge import GENESIS_HASH, canonical_json, make_frame, sha256_hex
 from sentientos.llm_router import LLMRouter
 from sentientos.planner import TaskPlan, TaskStep, parse_command
-from sentientos.tools import tool_create_file, tool_list_workspace, tool_read_file
+from sentientos.tools import (
+    tool_create_file,
+    tool_delete_dir,
+    tool_delete_file,
+    tool_list_workspace,
+    tool_mkdir_scope,
+    tool_move_file,
+    tool_patch_file,
+    tool_read_file,
+    tool_search_text,
+    tool_summarize_workspace,
+)
 
 # ── Prompt-injection quarantine ──────────────────────────────────────────────
 
@@ -51,9 +62,19 @@ def quarantine_untrusted_text(text: str, source: str = "file") -> Dict[str, Any]
 # ── Risk classification ──────────────────────────────────────────────────────
 
 def classify_risk(tool: str) -> str:
-    if tool in ("read_file", "list_workspace", "system_metrics", "fetch_help", "fetch_policy", "fetch_logs", "security_check"):
+    if tool in (
+        "read_file",
+        "list_workspace",
+        "search_text",
+        "summarize_workspace",
+        "system_metrics",
+        "fetch_help",
+        "fetch_policy",
+        "fetch_logs",
+        "security_check",
+    ):
         return "LOW"
-    if tool in ("create_file",):
+    if tool in ("create_file", "patch_file", "mkdir_scope", "move_file"):
         return "MED"
     return "HIGH"
 
@@ -265,6 +286,8 @@ class PlannerReaderWorker:
     capabilities: Set[str] = {
         "list_workspace",
         "read_file",
+        "search_text",
+        "summarize_workspace",
         "system_metrics",
         "fetch_help",
         "fetch_policy",
@@ -296,6 +319,10 @@ class PlannerReaderWorker:
             raise security.SecurityError(f"Worker '{self.name}' lacks capability for '{tool}'.")
         if tool == "list_workspace":
             return tool_list_workspace()
+        if tool == "search_text":
+            return tool_search_text(params.get("query", ""), max_results=int(params.get("max_results", 20)))
+        if tool == "summarize_workspace":
+            return tool_summarize_workspace()
         if tool == "read_file":
             res = tool_read_file(params.get("path", ""))
             if res.get("success") and isinstance(res.get("data"), dict):
@@ -307,10 +334,13 @@ class PlannerReaderWorker:
             path = params.get("path")
             mode = params.get("mode", "read")
             if path:
-                if mode == "write":
-                    security.validate_create_file(path, params.get("content", ""))
-                else:
-                    security.validate_read_file(path)
+                try:
+                    if mode == "write":
+                        security.validate_create_file(path, params.get("content", ""))
+                    else:
+                        security.validate_read_file(path)
+                except security.SecurityError as exc:
+                    return {"success": False, "data": None, "error": str(exc)}
             return {"success": True, "data": "ok", "error": None}
         if tool == "fetch_policy":
             return {"success": True, "data": security.describe_policy(), "error": None}
@@ -319,11 +349,46 @@ class PlannerReaderWorker:
 
 class WorkspaceFSWorker:
     name = "fs_worker"
-    capabilities: Set[str] = {"create_file", "clear_log"}
+    capabilities: Set[str] = {
+        "create_file",
+        "patch_file",
+        "delete_file",
+        "delete_dir",
+        "mkdir_scope",
+        "move_file",
+        "clear_log",
+    }
 
     def preview(self, tool: str, params: Dict[str, Any]) -> str:
         if tool == "create_file":
             return dry_run_diff(params.get("path", ""), params.get("content", ""))
+        if tool == "patch_file":
+            path = params.get("path", "")
+            old_text = params.get("old_text", "")
+            new_text = params.get("new_text", "")
+            try:
+                cur = security.safe_read_file(path)
+                if old_text in cur:
+                    return dry_run_diff(path, cur.replace(old_text, new_text, 1))
+            except security.SecurityError as exc:
+                return f"DRY-RUN BLOCKED: {exc}"
+            return f"DRY-RUN patch_file {path}: target text not found"
+        if tool == "delete_dir":
+            rel = str(params.get("path", ""))
+            try:
+                dest = security.validate_delete_dir(rel, require_exists=True, require_empty=True)
+            except security.SecurityError as exc:
+                return f"DRY-RUN BLOCKED: {exc}"
+            return f"DRY-RUN delete_dir (empty only): remove '{dest}'"
+        if tool == "mkdir_scope":
+            ws = security.WORKSPACE_ROOT.resolve()
+            rel = str(params.get("path", ""))
+            if not rel or rel.startswith(("/", "\\")) or ".." in rel or (len(rel) >= 2 and rel[1] == ":"):
+                return f"DRY-RUN BLOCKED: invalid workspace folder path '{rel}'"
+            dest = (ws / rel).resolve()
+            return f"DRY-RUN mkdir_scope: create folder '{dest}'"
+        if tool == "move_file":
+            return f"DRY-RUN move_file: '{params.get('src', '')}' -> '{params.get('dst', '')}'"
         return f"DRY-RUN {tool}: {canonical_json(params)}"
 
     def execute_write(
@@ -348,8 +413,10 @@ class WorkspaceFSWorker:
 
         # 2. Pre-mutation rollback snapshot
         snap: Optional[FileSnapshot] = None
-        if tool == "create_file":
+        if tool in ("create_file", "patch_file", "delete_file"):
             snap = snapshot_file(params.get("path", ""))
+        elif tool == "move_file":
+            snap = snapshot_file(params.get("src", ""))
 
         # 3. Also bridge through existing security.py single-use gateway
         legacy_token = security.create_approval_ticket(
@@ -363,6 +430,26 @@ class WorkspaceFSWorker:
 
         if tool == "create_file":
             res = tool_create_file(params.get("path", ""), params.get("content", ""))
+            res["snapshot"] = snap
+            return res
+        if tool == "patch_file":
+            res = tool_patch_file(params.get("path", ""), params.get("old_text", ""), params.get("new_text", ""))
+            res["snapshot"] = snap
+            return res
+        if tool == "delete_file":
+            res = tool_delete_file(params.get("path", ""))
+            res["snapshot"] = snap
+            return res
+        if tool == "delete_dir":
+            res = tool_delete_dir(params.get("path", ""))
+            res["snapshot"] = None
+            return res
+        if tool == "mkdir_scope":
+            res = tool_mkdir_scope(params.get("path", ""))
+            res["snapshot"] = None
+            return res
+        if tool == "move_file":
+            res = tool_move_file(params.get("src", ""), params.get("dst", ""), overwrite=bool(params.get("overwrite", False)))
             res["snapshot"] = snap
             return res
 
@@ -394,8 +481,51 @@ class VerifierAuditorWorker:
         if not result.get("success"):
             return False
         data = result.get("data")
+        ws = security.WORKSPACE_ROOT.resolve()
         if tool == "create_file":
-            return isinstance(data, dict) and data.get("bytes_written", -1) >= 0
+            if not isinstance(data, dict) or data.get("bytes_written", -1) < 0:
+                return False
+            rel = data.get("path")
+            return bool(rel and (ws / rel).is_file())
+        if tool == "patch_file":
+            if not isinstance(data, dict) or not data.get("patched"):
+                return False
+            rel = data.get("path")
+            return bool(rel and (ws / rel).is_file())
+        if tool == "mkdir_scope":
+            if not isinstance(data, dict) or not data.get("created"):
+                return False
+            rel = data.get("path")
+            if not rel:
+                return False
+            target = (ws / rel).resolve()
+            try:
+                target.relative_to(ws)
+            except ValueError:
+                return False
+            return target.is_dir()
+        if tool == "move_file":
+            if not isinstance(data, dict) or not data.get("moved"):
+                return False
+            src = data.get("src")
+            dst = data.get("dst")
+            return bool(src and dst and not (ws / src).exists() and (ws / dst).is_file())
+        if tool == "delete_file":
+            if not isinstance(data, dict) or not data.get("deleted"):
+                return False
+            rel = data.get("path")
+            return bool(rel and not (ws / rel).exists())
+        if tool == "delete_dir":
+            if not isinstance(data, dict) or not data.get("deleted"):
+                return False
+            rel = data.get("path")
+            if not rel:
+                return False
+            try:
+                target = security.validate_delete_dir(rel, require_exists=False, require_empty=False)
+            except security.SecurityError:
+                return False
+            return not target.exists()
         if tool == "read_file":
             return isinstance(data, dict) and "content" in data
         if tool == "list_workspace":
@@ -469,8 +599,9 @@ class HybridOrchestrator:
                 res = self.reader.execute_read(step.tool, step.params)
                 outputs.append({"step": step.tool, "result": res})
                 if not res.get("success"):
-                    self.auditor.record("read_failed", self.reader.name, str(res.get("error")), risk="LOW")
-                    return {"goal_id": goal_id, "goal_hash": goal_hash, "status": "failed", "outputs": outputs}
+                    err_msg = str(res.get("error"))
+                    self.auditor.record("read_failed", self.reader.name, err_msg, risk="LOW")
+                    return {"goal_id": goal_id, "goal_hash": goal_hash, "status": "failed", "reason": err_msg, "outputs": outputs}
 
         if proposals:
             return {

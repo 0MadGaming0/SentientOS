@@ -11,11 +11,18 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from sentientos.daemon import JarvisDaemon
+from sentientos.hud_proto import (
+    HUDState,
+    build_hud_state_from_result,
+    prompt_approval,
+    render_hud,
+)
 from sentientos.memory import MemoryGovernanceError
 from sentientos.security import SecurityError
+from sentientos.voice import VoiceAdapter, submit_via_voice_or_text
 
 
 def _print_json(data: object) -> None:
@@ -53,18 +60,152 @@ def handle_line(daemon: JarvisDaemon, line: str) -> bool:
             _print_json({"forgotten": daemon.forget_preference(parts[1])})
         elif cmd == "goal" and len(parts) >= 2:
             goal_text = text.split(maxsplit=1)[1]
-            _print_json(daemon.submit_goal(goal_text))
+            _print_json(submit_via_voice_or_text(daemon, goal_text, source="text"))
+        elif cmd in ("voice", "ptt"):
+            adapter = VoiceAdapter()
+            captured = adapter.push_to_talk()
+            if captured.cancelled or not captured.confirmed:
+                _print_json({"status": "cancelled", "input_source": captured.source, "backend": captured.backend})
+            else:
+                res = submit_via_voice_or_text(daemon, captured.transcript, source=captured.source)
+                _print_json(res)
+                adapter.speak(f"Goal status: {res.get('status', 'unknown')}")
         else:
-            _print_json(daemon.submit_goal(text))
+            _print_json(submit_via_voice_or_text(daemon, text, source="text"))
     except (SecurityError, MemoryGovernanceError, ValueError) as exc:
         print(f"ERROR: {exc}")
     return True
+
+
+def run_hud_loop(
+    daemon: JarvisDaemon,
+    voice: Optional[VoiceAdapter] = None,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+) -> int:
+    """Interactive terminal HUD loop with approval prompts and safe error recovery."""
+    adapter = voice or VoiceAdapter()
+    state = HUDState(system_state="ONLINE", current_goal="", execution_status="ready")
+    output_fn(render_hud(state))
+    output_fn("Commands: <goal>, 'voice'/'ptt', 'status', 'quit'")
+
+    while True:
+        try:
+            raw = input_fn("sentient-hud> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            output_fn("")
+            return 0
+        if not raw:
+            continue
+        if raw.lower() in ("quit", "exit"):
+            return 0
+        if raw.lower() == "status":
+            output_fn(json.dumps({"daemon": daemon.status(), "voice": adapter.status()}, indent=2, sort_keys=True, default=str))
+            continue
+
+        source = "text"
+        goal_text = raw
+        if raw.lower() in ("voice", "ptt"):
+            captured = adapter.push_to_talk()
+            if captured.cancelled or not captured.confirmed:
+                output_fn("[hud] Voice goal cancelled.")
+                continue
+            goal_text = captured.transcript
+            source = captured.source
+
+        try:
+            res = submit_via_voice_or_text(daemon, goal_text, source=source)
+            state = build_hud_state_from_result(goal_text, res, input_mode=source)
+            output_fn(render_hud(state))
+
+            if res.get("status") == "pending_approval" and res.get("ticket_id"):
+                queue = res.get("pending_tickets") or [{
+                    "ticket_id": res["ticket_id"],
+                    "risk": str(res.get("risk", "UNKNOWN")),
+                    "tool": str(res.get("tool", "")),
+                    "scope": str(res.get("scope", "workspace")),
+                    "diff_preview": str(res.get("diff_preview", "")),
+                }]
+                rejected_tasks = list(res.get("rejected_tasks") or [])
+                is_independent_multi = (len(queue) > 1 or bool(rejected_tasks)) and all(
+                    item.get("tool") == "delete_dir" for item in queue
+                )
+                outcomes = []
+                for rj in rejected_tasks:
+                    outcomes.append({"status": "denied", "error": rj.get("error", "")})
+                    output_fn(f"[hud] Rejected before execution: {rj.get('error', '')}")
+
+                for item in queue:
+                    tid = item["ticket_id"]
+                    ok = prompt_approval(
+                        ticket_id=tid,
+                        risk=str(item.get("risk", "UNKNOWN")),
+                        operation=str(item.get("tool", "")),
+                        scope=str(item.get("scope", "workspace")),
+                        diff_preview=str(item.get("diff_preview", "")),
+                        input_fn=input_fn,
+                    )
+                    if ok:
+                        daemon.approve(tid, actor="human", reason="hud_approved")
+                        exec_res = daemon.exec_pending(tid)
+                        outcomes.append(exec_res)
+                        state = build_hud_state_from_result(goal_text, exec_res, input_mode=source)
+                        output_fn(render_hud(state))
+                        if exec_res.get("status") != "done" and not is_independent_multi:
+                            break
+                    else:
+                        denied = daemon.deny(tid, actor="human", reason="hud_denied")
+                        outcomes.append({"status": "denied", **denied})
+                        state = build_hud_state_from_result(goal_text, {"status": "denied", **denied}, input_mode=source)
+                        output_fn(render_hud(state))
+                        if not is_independent_multi:
+                            break
+
+                if is_independent_multi:
+                    succeeded = sum(1 for o in outcomes if o.get("status") == "done")
+                    denied_cnt = sum(1 for o in outcomes if o.get("status") == "denied")
+                    agg = (
+                        "done" if succeeded == len(outcomes)
+                        else ("partial" if succeeded > 0 else ("denied" if denied_cnt == len(outcomes) else "failed"))
+                    )
+                    errs = [
+                        str(o.get("error") or (o.get("result", {}).get("error") if isinstance(o.get("result"), dict) else ""))
+                        for o in outcomes
+                        if o.get("status") != "done"
+                    ]
+                    errs = [e for e in errs if e]
+                    state = build_hud_state_from_result(
+                        goal_text,
+                        {"status": agg, "goal_id": res.get("goal_id", ""), "error": "; ".join(errs)},
+                        input_mode=source,
+                    )
+                    output_fn(render_hud(state))
+                adapter.speak(f"Goal status: {state.execution_status}")
+        except (SecurityError, MemoryGovernanceError, ValueError) as exc:
+            daemon.orchestrator.auditor.record("hud_error", "cli", str(exc), risk="LOW")
+            state = build_hud_state_from_result(
+                goal_text,
+                {"status": "failed", "reason": str(exc)},
+                input_mode=source,
+            )
+            output_fn(render_hud(state))
+            output_fn(f"[hud] Recovered to ready state after error: {exc}")
+        except Exception as exc:
+            daemon.orchestrator.auditor.record("hud_unexpected_error", "cli", f"{type(exc).__name__}: {exc}", risk="MED")
+            state = build_hud_state_from_result(
+                goal_text,
+                {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"},
+                input_mode=source,
+            )
+            output_fn(render_hud(state))
+            output_fn(f"[hud] Unexpected error handled ({type(exc).__name__}): {exc}")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="SentientOS JARVIS CLI / Daemon")
     parser.add_argument("--goal", help="Run a single goal and exit.")
     parser.add_argument("--status", action="store_true", help="Print daemon status and exit.")
+    parser.add_argument("--hud", action="store_true", help="Launch prototype terminal HUD.")
     args = parser.parse_args(argv)
 
     daemon = JarvisDaemon()
@@ -72,10 +213,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _print_json(daemon.status())
         return 0
     if args.goal:
-        _print_json(daemon.submit_goal(args.goal))
+        _print_json(submit_via_voice_or_text(daemon, args.goal, source="text"))
         return 0
+    if args.hud:
+        return run_hud_loop(daemon)
 
-    print("SentientOS JARVIS Daemon (type 'status', 'telemetry', 'approve <id>', 'exec <id>', 'quit')")
+    print("SentientOS JARVIS Daemon (type 'status', 'telemetry', 'approve <id>', 'exec <id>', 'voice', 'quit')")
     while True:
         try:
             line = input("sentient> ")

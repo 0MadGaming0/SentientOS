@@ -76,59 +76,79 @@ def run_closed_loop(
 
     # State-changing path: SECURE -> EXECUTE -> OBSERVE -> EVALUATE -> (RECOVER) -> LEARN
     trace.append("SECURE")
-    proposal = prop["proposals"][0]
-    step = proposal["step"]
-    ticket = proposal["ticket"]
-
-    approved = False if approver is None else bool(approver(ticket))
-    if not approved:
-        orch.tickets.deny(ticket.ticket_id, actor="policy", reason="not_approved")
+    proposals = prop["proposals"]
+    if not proposals:
         trace.extend(["EVALUATE", "LEARN"])
-        mem.put("task_state", goal_id, "denied")
-        mem.put("failure_recovery", goal_id, {"reason": "denied", "recovered": False})
-        return {"goal_id": goal_id, "status": "denied", "trace": trace, "ticket_id": ticket.ticket_id}
+        return {"goal_id": goal_id, "status": "failed", "trace": trace, "reason": "No executable proposals."}
 
-    orch.tickets.approve(ticket.ticket_id, actor="human")
+    # Fail-closed approval check for every proposed step before mutating state
+    for item in proposals:
+        ticket = item["ticket"]
+        approved = False if approver is None else bool(approver(ticket))
+        if not approved:
+            for p_rem in proposals:
+                if p_rem["ticket"].state == "PENDING":
+                    orch.tickets.deny(p_rem["ticket"].ticket_id, actor="policy", reason="not_approved")
+            trace.extend(["EVALUATE", "LEARN"])
+            mem.put("task_state", goal_id, "denied")
+            mem.put("failure_recovery", goal_id, {"reason": "denied", "recovered": False})
+            return {"goal_id": goal_id, "status": "denied", "trace": trace, "ticket_id": ticket.ticket_id}
+        orch.tickets.approve(ticket.ticket_id, actor="human")
 
-    attempts = 0
+    step_results: List[Dict[str, Any]] = []
+    total_attempts = 0
     last_exec: Dict[str, Any] = {}
-    while attempts <= max_retries:
-        attempts += 1
-        trace.append("EXECUTE")
-        if attempts > 1:
-            # Re-issue a fresh approved ticket for retry (never replay consumed nonce)
-            retry_t = orch.tickets.propose(goal_hash, orch.writer.name, step.tool, step.params)
-            orch.tickets.approve(retry_t.ticket_id, actor="human", reason=f"retry-{attempts}")
-            tid = retry_t.ticket_id
-        else:
-            tid = ticket.ticket_id
+    overall_status = "done"
 
-        last_exec = orch.exec_ticket(
-            ticket_id=tid,
-            goal_hash=goal_hash,
-            tool=step.tool,
-            params=step.params,
-            evaluator=evaluator,
-        )
-        trace.append("OBSERVE")
-        trace.append("EVALUATE")
-        if last_exec["status"] == "ok":
+    for item in proposals:
+        step = item["step"]
+        ticket = item["ticket"]
+        attempts = 0
+        last_exec = {}
+        while attempts <= max_retries:
+            attempts += 1
+            total_attempts += 1
+            trace.append("EXECUTE")
+            if attempts > 1:
+                # Re-issue a fresh approved ticket for retry (never replay consumed nonce)
+                retry_t = orch.tickets.propose(goal_hash, orch.writer.name, step.tool, step.params)
+                orch.tickets.approve(retry_t.ticket_id, actor="human", reason=f"retry-{attempts}")
+                tid = retry_t.ticket_id
+            else:
+                tid = ticket.ticket_id
+
+            last_exec = orch.exec_ticket(
+                ticket_id=tid,
+                goal_hash=goal_hash,
+                tool=step.tool,
+                params=step.params,
+                evaluator=evaluator,
+            )
+            trace.append("OBSERVE")
+            trace.append("EVALUATE")
+            if last_exec["status"] == "ok":
+                break
+            trace.append("RECOVER")
+            mem.put("failure_recovery", f"{goal_id}:{step.step_id}:{attempts}", {
+                "status": last_exec["status"],
+                "rollback_applied": last_exec.get("rollback_applied", False),
+            })
+
+        step_results.append({"step_id": step.step_id, "tool": step.tool, "exec": last_exec})
+        if last_exec.get("status") != "ok":
+            overall_status = last_exec.get("status", "failed")
             break
-        trace.append("RECOVER")
-        mem.put("failure_recovery", f"{goal_id}:{attempts}", {
-            "status": last_exec["status"],
-            "rollback_applied": last_exec.get("rollback_applied", False),
-        })
 
     trace.append("LEARN")
-    final_status = "done" if last_exec.get("status") == "ok" else last_exec.get("status", "failed")
+    final_status = overall_status
     mem.put("task_state", goal_id, final_status)
-    mem.put("execution_history", goal_id, {"status": final_status, "attempts": attempts})
-    mem.put("episodic", goal_id, {"goal": goal_text, "status": final_status, "attempts": attempts})
+    mem.put("execution_history", goal_id, {"status": final_status, "attempts": total_attempts, "steps": len(step_results)})
+    mem.put("episodic", goal_id, {"goal": goal_text, "status": final_status, "attempts": total_attempts})
     return {
         "goal_id": goal_id,
         "status": final_status,
-        "attempts": attempts,
+        "attempts": total_attempts,
         "trace": trace,
         "result": last_exec,
+        "steps": step_results,
     }

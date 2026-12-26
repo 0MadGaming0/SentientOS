@@ -26,10 +26,20 @@ _UNC_PATH_RE = re.compile(r'^(?:[\\/]{2}|\\\\?\?\\)')
 ALLOWED_EXTENSIONS: Set[str] = {".txt", ".md", ".csv", ".json", ".log"}
 ALLOWED_WRITE_EXTENSIONS: Set[str] = ALLOWED_EXTENSIONS
 
-STATE_CHANGING_TOOLS: Set[str] = {"create_file", "clear_log"}
+STATE_CHANGING_TOOLS: Set[str] = {
+    "create_file",
+    "patch_file",
+    "delete_file",
+    "delete_dir",
+    "mkdir_scope",
+    "move_file",
+    "clear_log",
+}
 READ_ONLY_TOOLS: Set[str] = {
     "list_workspace",
     "read_file",
+    "search_text",
+    "summarize_workspace",
     "system_metrics",
     "fetch_logs",
     "fetch_help",
@@ -44,6 +54,13 @@ TOOL_PARAM_SCHEMAS: Dict[str, Set[str]] = {
     "list_workspace": set(),
     "read_file": {"path"},
     "create_file": {"path", "content"},
+    "patch_file": {"path", "old_text", "new_text"},
+    "delete_file": {"path"},
+    "delete_dir": {"path"},
+    "mkdir_scope": {"path"},
+    "move_file": {"src", "dst", "overwrite"},
+    "search_text": {"query", "max_results"},
+    "summarize_workspace": set(),
     "system_metrics": set(),
     "fetch_logs": {"limit"},
     "fetch_help": set(),
@@ -265,6 +282,71 @@ def validate_read_file(relative_path: str) -> Path:
 
     if resolved.stat().st_size > MAX_FILE_SIZE:
         raise SecurityError(f"File exceeds size limit ({MAX_FILE_SIZE} bytes): '{relative_path}'")
+    return resolved
+
+
+def validate_delete_dir(
+    relative_path: str,
+    require_exists: bool = True,
+    require_empty: bool = True,
+) -> Path:
+    """
+    Validate a directory deletion target inside WORKSPACE_ROOT.
+    Never applies file-extension rules. Rejects traversal, absolute/drive/UNC
+    paths, symlinks (including symlinked parents), workspace root, and
+    (by default) missing or non-empty directories.
+    """
+    if not isinstance(relative_path, str) or not relative_path.strip():
+        raise SecurityError("Directory path must be a non-empty string.")
+    if "\0" in relative_path:
+        raise SecurityError(f"Path contains null byte: '{relative_path}'")
+    if _WIN_DRIVE_RE.match(relative_path):
+        raise SecurityError(f"Windows drive paths are not allowed: '{relative_path}'")
+    if _UNC_PATH_RE.match(relative_path) or relative_path.startswith(("//", "\\\\")):
+        raise SecurityError(f"UNC/network paths are not allowed: '{relative_path}'")
+    if "\\" in relative_path:
+        raise SecurityError(f"Backslashes are not allowed in paths: '{relative_path}'")
+
+    p = PurePosixPath(relative_path)
+    if p.is_absolute():
+        raise SecurityError(f"Absolute paths are not allowed: '{relative_path}'")
+
+    parts = [part for part in p.parts if part not in ("", ".")]
+    if not parts:
+        raise SecurityError("Refusing to delete the workspace root directory.")
+
+    for part in parts:
+        if part == "..":
+            raise SecurityError(f"Path traversal is not allowed (escapes the workspace sandbox): '{relative_path}'")
+        if not _SAFE_FILENAME.match(part):
+            raise SecurityError(f"Directory name contains disallowed characters: '{part}'")
+
+    ws_root = WORKSPACE_ROOT.resolve()
+    cursor = ws_root
+    for part in parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise SecurityError(f"Symlink directories are not allowed: '{relative_path}'")
+
+    resolved = cursor.resolve()
+    try:
+        resolved.relative_to(ws_root)
+    except ValueError:
+        raise SecurityError(f"Directory escapes the workspace sandbox: '{relative_path}'")
+    if resolved == ws_root:
+        raise SecurityError("Refusing to delete the workspace root directory.")
+
+    if require_exists:
+        if not resolved.exists():
+            raise SecurityError(f"Directory not found: '{relative_path}'")
+        if not resolved.is_dir():
+            raise SecurityError(f"Not a directory: '{relative_path}'")
+        if require_empty and any(resolved.iterdir()):
+            raise SecurityError(
+                f"Cannot delete non-empty directory '{relative_path}': "
+                "only empty directories are supported (recursive deletion is disabled)."
+            )
+
     return resolved
 
 
