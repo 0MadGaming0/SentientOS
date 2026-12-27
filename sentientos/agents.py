@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 
 from sentientos import security
+from sentientos import windows_adapter
 from sentientos.bridge import GENESIS_HASH, canonical_json, make_frame, sha256_hex
 from sentientos.llm_router import LLMRouter
 from sentientos.planner import TaskPlan, TaskStep, parse_command
@@ -357,6 +358,12 @@ class WorkspaceFSWorker:
         "mkdir_scope",
         "move_file",
         "clear_log",
+        "windows_mkdir",
+        "windows_create_file",
+        "windows_move_file",
+        "windows_delete_dir",
+        "windows_delete_file",
+        "windows_delete_tree",
     }
 
     def preview(self, tool: str, params: Dict[str, Any]) -> str:
@@ -389,6 +396,29 @@ class WorkspaceFSWorker:
             return f"DRY-RUN mkdir_scope: create folder '{dest}'"
         if tool == "move_file":
             return f"DRY-RUN move_file: '{params.get('src', '')}' -> '{params.get('dst', '')}'"
+        if tool == "windows_mkdir":
+            scope_label = str(params.get("scope", "desktop")).title()
+            return f"DRY-RUN windows_mkdir [Windows {scope_label}]: create {scope_label}/{params.get('path', '')}/"
+        if tool == "windows_create_file":
+            return (
+                f"DRY-RUN windows_create_file [Windows Desktop]: create Desktop/{params.get('path', '')} "
+                f"(overwrite=False, sha256={str(params.get('content_hash', ''))[:12]}...)"
+            )
+        if tool == "windows_move_file":
+            return (
+                f"DRY-RUN windows_move_file [Windows Desktop]: "
+                f"Desktop/{params.get('src', '')} -> Desktop/{params.get('dst', '')} (overwrite=False)"
+            )
+        if tool == "windows_delete_dir":
+            return f"DRY-RUN windows_delete_dir [Windows Desktop]: delete Desktop/{params.get('path', '')}/ (empty directory only)"
+        if tool == "windows_delete_file":
+            return f"DRY-RUN windows_delete_file [Windows Desktop]: delete Desktop/{params.get('path', '')}"
+        if tool == "windows_delete_tree":
+            return (
+                f"DRY-RUN windows_delete_tree [Windows {str(params.get('scope', 'desktop')).title()}]: "
+                f"permanently delete {str(params.get('scope', 'desktop')).title()}/{params.get('path', '')}/ "
+                f"(manifest_hash={str(params.get('manifest_hash', ''))[:12]}...)"
+            )
         return f"DRY-RUN {tool}: {canonical_json(params)}"
 
     def execute_write(
@@ -451,6 +481,53 @@ class WorkspaceFSWorker:
         if tool == "move_file":
             res = tool_move_file(params.get("src", ""), params.get("dst", ""), overwrite=bool(params.get("overwrite", False)))
             res["snapshot"] = snap
+            return res
+        if tool == "windows_mkdir":
+            res = windows_adapter.windows_mkdir(
+                params.get("path", ""),
+                scope=str(params.get("scope", "desktop")),
+            )
+            res["snapshot"] = None
+            return res
+        if tool == "windows_create_file":
+            res = windows_adapter.windows_create_file(
+                params.get("path", ""),
+                params.get("content", ""),
+                scope=str(params.get("scope", "desktop")),
+                overwrite=bool(params.get("overwrite", False)),
+            )
+            res["snapshot"] = None
+            return res
+        if tool == "windows_move_file":
+            res = windows_adapter.windows_move_file(
+                params.get("src", ""),
+                params.get("dst", ""),
+                scope=str(params.get("scope", "desktop")),
+                overwrite=bool(params.get("overwrite", False)),
+            )
+            res["snapshot"] = None
+            return res
+        if tool == "windows_delete_dir":
+            res = windows_adapter.windows_delete_dir(
+                params.get("path", ""),
+                scope=str(params.get("scope", "desktop")),
+            )
+            res["snapshot"] = None
+            return res
+        if tool == "windows_delete_file":
+            res = windows_adapter.windows_delete_file(
+                params.get("path", ""),
+                scope=str(params.get("scope", "desktop")),
+            )
+            res["snapshot"] = None
+            return res
+        if tool == "windows_delete_tree":
+            res = windows_adapter.windows_delete_tree(
+                params.get("path", ""),
+                expected_manifest_hash=str(params.get("manifest_hash", "")),
+                scope=str(params.get("scope", "desktop")),
+            )
+            res["snapshot"] = None
             return res
 
         return {"success": True, "data": {"cleared": True}, "error": None, "snapshot": None}
@@ -530,6 +607,8 @@ class VerifierAuditorWorker:
             return isinstance(data, dict) and "content" in data
         if tool == "list_workspace":
             return isinstance(data, dict) and "files" in data
+        if tool in ("windows_mkdir", "windows_create_file", "windows_move_file", "windows_delete_dir", "windows_delete_file", "windows_delete_tree"):
+            return windows_adapter.verify_windows_result(tool, result)
         return True
 
 
@@ -638,10 +717,17 @@ class HybridOrchestrator:
         snap: Optional[FileSnapshot] = res.get("snapshot")
         ok = self.auditor.verify_result(tool, res) and (True if evaluator is None else bool(evaluator(res)))
         if not ok:
-            if snap is not None:
+            recovered = False
+            if tool in ("windows_mkdir", "windows_create_file", "windows_move_file"):
+                op_id = str(res.get("operation_id") or "")
+                if op_id:
+                    rec = windows_adapter.recover_windows_operation(op_id)
+                    recovered = bool(rec.get("recovered", False))
+            elif snap is not None:
                 restore_snapshot(snap)
+                recovered = True
             self.auditor.record("exec_rolled_back", self.writer.name, ticket_id, risk="MED")
-            return {"status": "rolled_back", "result": res, "rollback_applied": snap is not None}
+            return {"status": "rolled_back", "result": res, "rollback_applied": recovered}
 
         self.auditor.record("exec_ok", self.writer.name, ticket_id, risk=classify_risk(tool))
         return {"status": "ok", "result": res, "rollback_applied": False}

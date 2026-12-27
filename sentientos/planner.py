@@ -4,6 +4,7 @@ planner.py  -  Rule-based natural-language command planner for SentientOS.
 Converts user text commands into structured task plans.
 No LLM / API required - pure keyword matching and pattern rules.
 """
+import hashlib
 import re
 from dataclasses import dataclass, field
 from typing import Optional
@@ -32,12 +33,14 @@ class TaskPlan:
 # and explicit file operations (create_file, read_file) take precedence over
 # generic file listing and summary queries.
 _PATTERNS = [
+    # 0. Compound Windows Desktop folder + file creation
+    (re.compile(r'\b(?:create|make)\b.*\b(?:folder|directory|dir)\b.*\bdesktop\b.*\band\b.*\b(?:create|make|write)\b', re.I), "windows_desktop_folder_and_file"),
     # 1. System status, dashboard, health, info
     (re.compile(r'\b(status|dashboard|health|info)\b', re.I), "system_status"),
     # 2. Multi-step project scaffold (folder containing subfolders + README)
     (re.compile(r'\b(create|make|set\s*up|setup)\b.*\bfolder\b.*\bcontaining\b', re.I), "project_scaffold"),
-    # 3. Create folder / directory
-    (re.compile(r'^\s*(?:please\s+)?(?:mkdir|create\s+(?:a\s+)?(?:new\s+)?(?:folder|directory|dir))\b', re.I), "mkdir_scope"),
+    # 3. Create folder / directory (supports both "create folder X" and "create X folder")
+    (re.compile(r'^\s*(?:please\s+)?(?:mkdir|(?:create|make)\s+(?:a\s+)?(?:new\s+)?(?:(?:folder|directory|dir)\b|["\']?[\w\-. ]+["\']?\s+(?:folder|directory|dir)\b))', re.I), "mkdir_scope"),
     # 3b. Delete empty folder(s) / directory(ies)
     (re.compile(r'^\s*(?:please\s+)?(?:rmdir|remove\s+(?:the\s+)?(?:empty\s+)?(?:folders?|directories?|dirs?)\b|(?:delete|remove|rm)\s+.+\b(?:folders?|directories?|dirs?)\b|(?:delete|remove|rm)\s+(?:the\s+)?(?:empty\s+)?(?:folders?|directories?|dirs?)\b)', re.I), "delete_dir"),
     # 4. Move / organize file within workspace
@@ -276,7 +279,8 @@ def _make_plan_unknown(command: str) -> TaskPlan:
 
 
 _EXTERNAL_DEST_RE = re.compile(
-    r'\b(?:in|on|into|inside|to|at)\s+(?:my\s+|the\s+|windows\s+)?(desktop|documents|downloads|pictures|videos|music|home)\b',
+    r'\b(?:from|in|on|into|inside|to|at)\s+(?:my\s+|the\s+|windows\s+)?(desktop|documents|downloads|pictures|videos|music|home)\b'
+    r'|\b(desktop|downloads)[\\/]',
     re.I,
 )
 
@@ -285,8 +289,20 @@ def _detect_external_destination(text: str) -> Optional[str]:
     """Return external destination label if user explicitly targets outside workspace."""
     m = _EXTERNAL_DEST_RE.search(text)
     if m:
-        return m.group(1).lower()
+        return (m.group(1) or m.group(2)).lower()
     return None
+
+
+def _detect_external_destinations(text: str) -> list[str]:
+    """Return all unique external destinations mentioned in order."""
+    dests: list[str] = []
+    seen: set[str] = set()
+    for m in _EXTERNAL_DEST_RE.finditer(text):
+        d = (m.group(1) or m.group(2)).lower()
+        if d not in seen:
+            seen.add(d)
+            dests.append(d)
+    return dests
 
 
 def extract_delete_dir_targets(text: str) -> list[str]:
@@ -299,7 +315,7 @@ def extract_delete_dir_targets(text: str) -> list[str]:
         flags=re.I,
     ).strip()
     body = re.sub(
-        r'\s+(?:from|in|of|inside|at)\s+(?:my\s+|the\s+)?workspace\s*$',
+        r'\s+(?:from|in|on|of|inside|at)\s+(?:my\s+|the\s+|windows\s+)?(?:workspace|desktop|documents|downloads|pictures|videos|music|home)\s*$',
         '',
         body,
         flags=re.I,
@@ -321,15 +337,171 @@ def extract_delete_dir_targets(text: str) -> list[str]:
     return targets
 
 
+def _extract_windows_delete_targets(text: str) -> list[dict]:
+    """
+    Parse one or more Windows Desktop deletion targets using structured clause
+    extraction (never ad-hoc whole-string stripping). Derives file extensions
+    strictly from the basename and orders files before directories.
+    """
+    body = text.strip().rstrip(".!?")
+    raw_parts = re.split(r'\s*,\s*|\s+\band\b\s+', body, flags=re.I)
+    parsed: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    last_dir: Optional[str] = None
+
+    _BAD_REMNANT = re.compile(r'\b(?:delete|remove|rmdir|inside|then|also|from)\b', re.I)
+
+    for part in raw_parts:
+        clause = part.strip()
+        if not clause:
+            continue
+
+        # 1. Strip per-clause connectors and action verb
+        clause = re.sub(r'^(?:then|also|please)\s+', '', clause, flags=re.I).strip()
+        clause = re.sub(r'^(?:delete|remove|rm|rmdir)\s+', '', clause, flags=re.I).strip()
+        clause = re.sub(r'^(?:the\s+)?', '', clause, flags=re.I).strip()
+
+        # 2. Detect explicit kind before stripping labels
+        explicit_file = bool(re.search(r'^\s*(?:the\s+)?file\b|\bfile\s+(?:named|called)?\b', clause, re.I))
+        explicit_dir = bool(re.search(r'^\s*(?:the\s+)?(?:empty\s+)?(?:folders?|directories?|dirs?)\b', clause, re.I))
+
+        # 3. Handle explicit Desktop/... or Downloads/... path prefix
+        m_abs_desk = re.search(r'\b(?:desktop|downloads)[\\/]([^\s"\']+)', clause, re.I)
+        if m_abs_desk:
+            rel_path = m_abs_desk.group(1).replace("\\", "/").strip("/")
+            if not rel_path:
+                raise ValueError(f"Malformed Desktop path in clause: '{part.strip()}'")
+            basename = rel_path.rsplit("/", 1)[-1]
+            has_ext = bool(re.search(r'\.[A-Za-z0-9]{1,8}$', basename))
+            is_file = explicit_file or (has_ext and not explicit_dir)
+            if explicit_file and not is_file:
+                is_file = True
+            tool = "windows_delete_file" if is_file else "windows_delete_dir"
+            label = "file" if is_file else "empty directory"
+            if not is_file:
+                last_dir = rel_path
+            key = (tool, rel_path.lower())
+            if key not in seen:
+                seen.add(key)
+                parsed.append({"tool": tool, "path": rel_path, "label": label})
+            continue
+
+        # 4. Extract named container folder qualifier:
+        #    - "inside folder Test" / "in the folder Test" / "from my desktop folder Test"
+        parent_dir: Optional[str] = None
+        inside_ref = False
+        m_container = re.search(
+            r'\b(?:inside|in|under|from)\s+(?:my\s+|the\s+|windows\s+)?(?:(?:desktop|downloads)\s+)?'
+            r'(?:folder|directory|dir)\s+(?:named\s+|called\s+)?["\']?([^\s"\']+)["\']?',
+            clause,
+            re.I,
+        )
+        if m_container:
+            parent_dir = m_container.group(1).strip().strip("'\"")
+            clause = (clause[:m_container.start()] + " " + clause[m_container.end():]).strip()
+            # Re-evaluate explicit_dir strictly against the remaining target clause
+            explicit_dir = bool(re.search(r'^\s*(?:the\s+)?(?:empty\s+)?(?:folders?|directories?|dirs?)\b', clause, re.I))
+        elif re.search(r'\b(?:inside|in)\s+(?:it|that\s+folder|the\s+folder|the\s+directory|there)\b', clause, re.I):
+            inside_ref = True
+            clause = re.sub(
+                r'\b(?:inside|in)\s+(?:it|that\s+folder|the\s+folder|the\s+directory|there)\b',
+                '',
+                clause,
+                flags=re.I,
+            ).strip()
+
+        # 5. Strip Desktop/Downloads destination phrase anywhere in clause
+        clause = re.sub(
+            r'\b(?:from|in|on|of|inside|at)\s+(?:my\s+|the\s+|windows\s+)?(?:desktop|downloads)(?:\s+folder)?\b',
+            '',
+            clause,
+            flags=re.I,
+        ).strip()
+
+        # 6. Strip leading/trailing kind and naming labels
+        clause = re.sub(r'^(?:the\s+)?(?:empty\s+)?(?:folders?|directories?|dirs?|file)\s+', '', clause, flags=re.I).strip()
+        clause = re.sub(r'^(?:the\s+)?empty\s+', '', clause, flags=re.I).strip()
+        clause = re.sub(r'^(?:named|called)\s+', '', clause, flags=re.I).strip()
+        clause = re.sub(r'\s+(?:empty\s+)?(?:folders?|directories?|dirs?|files?)\s*$', '', clause, flags=re.I).strip()
+        clause = clause.strip().strip("'\"").strip()
+
+        if not clause:
+            continue
+
+        # Reject malformed/unparsed leftover command prose before approval
+        if _BAD_REMNANT.search(clause):
+            raise ValueError(f"Ambiguous deletion target: '{part.strip()}'")
+
+        if parent_dir:
+            target = f"{parent_dir}/{clause}"
+        elif inside_ref:
+            if not last_dir:
+                raise ValueError(f"Ambiguous relative deletion target: '{part.strip()}'")
+            target = f"{last_dir}/{clause}"
+        else:
+            target = clause
+
+        # Derive extension strictly from basename
+        basename = target.rsplit("/", 1)[-1]
+        has_ext = bool(re.search(r'\.[A-Za-z0-9]{1,8}$', basename))
+        is_file = explicit_file or (has_ext and not explicit_dir)
+
+        if is_file:
+            tool = "windows_delete_file"
+            label = "file"
+        else:
+            tool = "windows_delete_dir"
+            label = "empty directory"
+            last_dir = target
+
+        key = (tool, target.lower())
+        if key not in seen:
+            seen.add(key)
+            parsed.append({"tool": tool, "path": target, "label": label})
+
+    # Dependency-aware ordering: delete files before directories
+    files = [item for item in parsed if item["tool"] == "windows_delete_file"]
+    dirs = [item for item in parsed if item["tool"] == "windows_delete_dir"]
+    return files + dirs
+
+
 def _make_plan_delete_dir(text: str) -> TaskPlan:
     ext_dest = _detect_external_destination(text)
+    if ext_dest in ("desktop", "downloads"):
+        try:
+            ops = _extract_windows_delete_targets(text)
+        except ValueError as exc:
+            return TaskPlan(
+                command="windows_delete",
+                steps=[],
+                understood=False,
+                rejection_reason=str(exc),
+            )
+        if not ops:
+            return TaskPlan(
+                command="windows_delete_dir",
+                steps=[],
+                understood=False,
+                rejection_reason=f"Please specify one or more {ext_dest.title()} targets to delete.",
+            )
+        steps = [
+            TaskStep(
+                i,
+                f"Delete {ext_dest.title()} {op['label']}: {op['path']}",
+                op["tool"],
+                {"path": op["path"], "scope": ext_dest},
+                requires_approval=True,
+            )
+            for i, op in enumerate(ops, start=1)
+        ]
+        return TaskPlan(command="windows_delete", steps=steps)
     if ext_dest is not None:
         return TaskPlan(
             command="delete_dir",
             steps=[],
             understood=False,
             rejection_reason=(
-                f"Unsupported destination '{ext_dest}': deletion is restricted to the workspace."
+                f"Unsupported destination '{ext_dest}': deletion is restricted to the workspace and authorized Windows roots (desktop, downloads)."
             ),
         )
     targets = extract_delete_dir_targets(text)
@@ -353,18 +525,105 @@ def _make_plan_delete_dir(text: str) -> TaskPlan:
     return TaskPlan(command="delete_dir", steps=steps)
 
 
-def _make_plan_mkdir_scope(text: str) -> TaskPlan:
-    ext_dest = _detect_external_destination(text)
-    if ext_dest is not None:
-        return TaskPlan(
-            command="mkdir_scope",
-            steps=[],
-            understood=False,
-            rejection_reason=(
-                f"Unsupported destination '{ext_dest}': Phase 1 is restricted to the workspace. "
-                "Refusing to redirect external requests into workspace."
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _make_plan_windows_desktop_folder_and_file(text: str) -> TaskPlan:
+    m_folder = re.search(
+        r'\b(?:folder|directory|dir)\s+(?:named\s+|called\s+)?["\']?(.+?)["\']?\s+(?:on|in|into|inside|at)\s+(?:my\s+|the\s+|windows\s+)?desktop\b',
+        text,
+        re.I,
+    )
+    m_file = re.search(
+        r'\band\s+(?:(?:inside|in)\s+(?:it|the\s+folder|that\s+folder|the\s+directory|there)\s+|there\s+)?'
+        r'(?:create|make|write)\s+(?:a\s+)?(?:file\s+)?(?:named\s+|called\s+)?["\']?([^\s"\']+\.[A-Za-z0-9]+)["\']?'
+        r'(?:\s+(?:inside|in)\s+(?:it|the\s+folder|that\s+folder|the\s+directory))?'
+        r'(?:\s+with\s+(?:the\s+)?(?:content|text)\s+|\s+with\s+)(.+?)\s*$',
+        text,
+        re.I,
+    )
+    if not m_folder or not m_file:
+        return _make_plan_unknown(text)
+    folder = m_folder.group(1).strip().strip("'\"").rstrip(".!?")
+    filename = m_file.group(1).strip().strip("'\"")
+    raw_content = m_file.group(2).strip()
+    if (raw_content.startswith('"') and raw_content.endswith('"')) or (
+        raw_content.startswith("'") and raw_content.endswith("'")
+    ):
+        content = raw_content[1:-1]
+    elif raw_content.endswith(".") and not raw_content.endswith(".."):
+        content = raw_content[:-1].rstrip()
+    else:
+        content = raw_content
+    file_rel = f"{folder}/{filename}"
+    return TaskPlan(
+        command="windows_desktop_folder_and_file",
+        steps=[
+            TaskStep(
+                1,
+                f"Create Desktop/{folder}/",
+                "windows_mkdir",
+                {"path": folder, "scope": "desktop"},
+                requires_approval=True,
             ),
+            TaskStep(
+                2,
+                f"Create Desktop/{file_rel}",
+                "windows_create_file",
+                {
+                    "path": file_rel,
+                    "content": content,
+                    "content_hash": _sha256_text(content),
+                    "scope": "desktop",
+                    "overwrite": False,
+                },
+                requires_approval=True,
+            ),
+        ],
+    )
+
+
+def _make_plan_mkdir_scope(text: str) -> TaskPlan:
+    ext_dests = _detect_external_destinations(text)
+    if ext_dests:
+        authorized = {"desktop", "downloads"}
+        unauthorized = [d for d in ext_dests if d not in authorized]
+        if unauthorized:
+            return TaskPlan(
+                command="mkdir_scope",
+                steps=[],
+                understood=False,
+                rejection_reason=(
+                    f"Unsupported destination '{unauthorized[0]}': external destination is not authorized. "
+                    "Refusing to redirect external requests into workspace."
+                ),
+            )
+        m_desk = re.search(
+            r'(?:mkdir|folder|directory|dir)\s+(?:named\s+|called\s+)?["\']?(.+?)["\']?\s+(?:on|in|into|inside|at)\s+(?:my\s+|the\s+|windows\s+)?(?:desktop|downloads)\b',
+            text,
+            re.I,
         )
+        if not m_desk:
+            m_desk = re.search(
+                r'(?:create|make)\s+(?:a\s+)?(?:new\s+)?["\']?(.+?)["\']?\s+(?:folder|directory|dir)\s+(?:on|in|into|inside|at)\s+(?:my\s+|the\s+|windows\s+)?(?:desktop|downloads)\b',
+                text,
+                re.I,
+            )
+        if not m_desk:
+            return _make_plan_unknown(text)
+        folder = m_desk.group(1).strip().strip("'\"").rstrip(".!?")
+        steps = [
+            TaskStep(
+                i,
+                f"Create {dest.title()}/{folder}/",
+                "windows_mkdir",
+                {"path": folder, "scope": dest},
+                requires_approval=True,
+            )
+            for i, dest in enumerate(ext_dests, start=1)
+        ]
+        return TaskPlan(command="windows_mkdir", steps=steps)
     m = re.search(
         r'(?:mkdir|folder|directory|dir)\s+(?:named\s+|called\s+)?["\']?([^\s"\']+)["\']?',
         text,
@@ -382,6 +641,38 @@ def _make_plan_mkdir_scope(text: str) -> TaskPlan:
 
 
 def _make_plan_move_file(text: str) -> TaskPlan:
+    ext_dest = _detect_external_destination(text)
+    if ext_dest == "desktop":
+        m_desk = re.search(
+            r'(?:move|organize|rename)\s+(?:file\s+)?["\']?([^\s"\']+)["\']?\s+(?:to|into)\s+["\']?([^\s"\']+)["\']?',
+            text,
+            re.I,
+        )
+        if not m_desk:
+            return _make_plan_unknown(text)
+        src = m_desk.group(1).rstrip(".!?")
+        dst = m_desk.group(2).rstrip(".!?")
+        return TaskPlan(
+            command="windows_move_file",
+            steps=[
+                TaskStep(
+                    1,
+                    f"Move Desktop/{src} -> Desktop/{dst}",
+                    "windows_move_file",
+                    {"src": src, "dst": dst, "scope": "desktop", "overwrite": False},
+                    requires_approval=True,
+                ),
+            ],
+        )
+    if ext_dest is not None:
+        return TaskPlan(
+            command="move_file",
+            steps=[],
+            understood=False,
+            rejection_reason=(
+                f"Unsupported destination '{ext_dest}': external destination is not authorized."
+            ),
+        )
     m = re.search(
         r'(?:move|organize|rename)\s+(?:file\s+)?["\']?([^\s"\']+)["\']?\s+(?:to|into)\s+["\']?([^\s"\']+)["\']?',
         text,
@@ -480,12 +771,50 @@ def parse_command(text: str) -> TaskPlan:
 
     for pattern, handler in _PATTERNS:
         if pattern.search(text):
-            if handler == "list_files":
+            if handler == "windows_desktop_folder_and_file":
+                return _make_plan_windows_desktop_folder_and_file(text)
+            elif handler == "list_files":
                 return _make_plan_list_files()
             elif handler == "read_file":
                 fname = _extract_read_filename(text)
                 return _make_plan_read_file(fname)
             elif handler == "create_file":
+                ext_dest = _detect_external_destination(text)
+                if ext_dest == "desktop":
+                    m_df = re.search(
+                        r'(?:file\s+)?(?:named\s+|called\s+)?["\']?([^\s"\']+\.[A-Za-z0-9]+)["\']?',
+                        text,
+                        re.I,
+                    )
+                    fname = m_df.group(1).strip() if m_df else "new_file.txt"
+                    content = _extract_content(text)
+                    return TaskPlan(
+                        command="windows_create_file",
+                        steps=[
+                            TaskStep(
+                                1,
+                                f"Create Desktop/{fname}",
+                                "windows_create_file",
+                                {
+                                    "path": fname,
+                                    "content": content,
+                                    "content_hash": _sha256_text(content),
+                                    "scope": "desktop",
+                                    "overwrite": False,
+                                },
+                                requires_approval=True,
+                            ),
+                        ],
+                    )
+                if ext_dest is not None:
+                    return TaskPlan(
+                        command="create_file",
+                        steps=[],
+                        understood=False,
+                        rejection_reason=(
+                            f"Unsupported destination '{ext_dest}': external destination is not authorized."
+                        ),
+                    )
                 fname = _extract_create_filename(text)
                 content = _extract_content(text)
                 return _make_plan_create_file(fname, content)

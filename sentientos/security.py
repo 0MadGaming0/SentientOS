@@ -34,6 +34,12 @@ STATE_CHANGING_TOOLS: Set[str] = {
     "mkdir_scope",
     "move_file",
     "clear_log",
+    "windows_mkdir",
+    "windows_create_file",
+    "windows_move_file",
+    "windows_delete_dir",
+    "windows_delete_file",
+    "windows_delete_tree",
 }
 READ_ONLY_TOOLS: Set[str] = {
     "list_workspace",
@@ -59,6 +65,12 @@ TOOL_PARAM_SCHEMAS: Dict[str, Set[str]] = {
     "delete_dir": {"path"},
     "mkdir_scope": {"path"},
     "move_file": {"src", "dst", "overwrite"},
+    "windows_mkdir": {"path", "scope"},
+    "windows_create_file": {"path", "content", "content_hash", "scope", "overwrite"},
+    "windows_move_file": {"src", "dst", "scope", "overwrite"},
+    "windows_delete_dir": {"path", "scope"},
+    "windows_delete_file": {"path", "scope"},
+    "windows_delete_tree": {"path", "scope", "manifest_hash"},
     "search_text": {"query", "max_results"},
     "summarize_workspace": set(),
     "system_metrics": set(),
@@ -475,6 +487,40 @@ def authorize_tool_invocation(
             f"Execution denied: unexpected parameters {sorted(unexpected_keys)} for tool '{tool_name}'."
         )
 
+    # Independent validation for Windows operations
+    if tool_name in ("windows_mkdir", "windows_create_file", "windows_move_file", "windows_delete_dir", "windows_delete_file", "windows_delete_tree"):
+        from sentientos import windows_adapter as win_ad
+
+        scope = str(params.get("scope", ""))
+        if tool_name == "windows_mkdir":
+            win_ad.validate_windows_mkdir(str(params.get("path", "")), scope=scope)
+        elif tool_name == "windows_create_file":
+            content = params.get("content", "")
+            validated = win_ad.validate_windows_create_file(
+                str(params.get("path", "")),
+                content,
+                scope=scope,
+                overwrite=bool(params.get("overwrite", False)),
+            )
+            claimed_hash = params.get("content_hash")
+            if claimed_hash and str(claimed_hash).lower() != validated["content_hash"].lower():
+                raise SecurityError("Execution denied: content_hash mismatch for windows_create_file.")
+        elif tool_name == "windows_move_file":
+            win_ad.validate_windows_move_file(
+                str(params.get("src", "")),
+                str(params.get("dst", "")),
+                scope=scope,
+                overwrite=bool(params.get("overwrite", False)),
+            )
+        elif tool_name == "windows_delete_dir":
+            win_ad.validate_windows_delete_dir(str(params.get("path", "")), scope=scope)
+        elif tool_name == "windows_delete_file":
+            win_ad.validate_windows_delete_file(str(params.get("path", "")), scope=scope)
+        elif tool_name == "windows_delete_tree":
+            win_ad.validate_windows_delete_tree(str(params.get("path", "")), scope=scope)
+            if not str(params.get("manifest_hash", "")).strip():
+                raise SecurityError("Execution denied: missing manifest_hash for windows_delete_tree.")
+
     # Check if this tool changes state
     if tool_name in STATE_CHANGING_TOOLS:
         verify_and_consume_approval(approval_token, tool_name, params, session_id)
@@ -493,6 +539,9 @@ def describe_policy() -> dict:
         "absolute_paths": "REJECTED",
         "path_traversal": "REJECTED",
         "windows_paths": "REJECTED",
+        "windows_desktop_enabled": True,
+        "windows_authorized_roots": ["desktop", "downloads"],
+        "windows_allowed_extensions": [".md", ".txt"],
         "symlink_escapes": "REJECTED",
         "approval_binding": "ENFORCED",
     }

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from sentientos import security
+from sentientos import windows_adapter
 from sentientos.agents import (
     FileSnapshot,
     HybridOrchestrator,
@@ -23,7 +24,7 @@ from sentientos.bridge import encode_com1_frame, make_frame, sha256_hex, verify_
 from sentientos.lifecycle import run_closed_loop
 from sentientos.llm_router import LLMRouter
 from sentientos.memory import GovernedMemory
-from sentientos.planner import _detect_external_destination, extract_delete_dir_targets
+from sentientos.planner import _detect_external_destination, _extract_windows_delete_targets, extract_delete_dir_targets
 
 _DELETE_RE = re.compile(r"^(?:delete|remove|rm)\s+(?:(file)\s+)?(.+?)\s*$", re.I)
 _DELETE_DIR_RE = re.compile(
@@ -49,16 +50,43 @@ def _looks_like_workspace_dir(raw_path: str) -> bool:
 
 
 def parse_privileged_commands(goal_text: str) -> List[Dict[str, Any]]:
-    """Detect one or more HIGH-risk privileged operations (delete_dir / delete_file / folder_access)."""
+    """Detect one or more HIGH-risk privileged operations (delete_dir / delete_file / windows_delete_* / folder_access)."""
     text = goal_text.strip()
     if _DELETE_DIR_RE.match(text):
         ext_dest = _detect_external_destination(text)
+        if ext_dest in ("desktop", "downloads"):
+            try:
+                ops = _extract_windows_delete_targets(text)
+            except ValueError as exc:
+                return [{
+                    "tool": "windows_delete_dir",
+                    "params": {"path": "", "scope": ext_dest},
+                    "risk": "HIGH",
+                    "error": str(exc),
+                }]
+            if not ops:
+                return [{
+                    "tool": "windows_delete_dir",
+                    "params": {"path": "", "scope": ext_dest},
+                    "risk": "HIGH",
+                    "error": f"Please specify one or more {ext_dest.title()} targets to delete.",
+                }]
+            if len(ops) == 1 and ops[0]["tool"] == "windows_delete_dir" and not re.search(r'\bempty\b', text, re.I):
+                return [{
+                    "tool": "windows_delete_tree",
+                    "params": {"path": ops[0]["path"], "scope": ext_dest},
+                    "risk": "HIGH",
+                }]
+            return [
+                {"tool": op["tool"], "params": {"path": op["path"], "scope": ext_dest}, "risk": "HIGH"}
+                for op in ops
+            ]
         if ext_dest is not None:
             return [{
                 "tool": "delete_dir",
                 "params": {"path": ""},
                 "risk": "HIGH",
-                "error": f"Unsupported destination '{ext_dest}': deletion is restricted to the workspace.",
+                "error": f"Unsupported destination '{ext_dest}': deletion is restricted to the workspace and authorized Windows roots (desktop, downloads).",
             }]
         targets = extract_delete_dir_targets(text)
         if not targets:
@@ -77,6 +105,41 @@ def parse_privileged_commands(goal_text: str) -> List[Dict[str, Any]]:
     if m_del:
         explicit_file = m_del.group(1) is not None
         raw_path = m_del.group(2).strip().strip("'\"")
+        ext_dest = _detect_external_destination(text)
+        if ext_dest in ("desktop", "downloads"):
+            try:
+                ops = _extract_windows_delete_targets(text)
+            except ValueError as exc:
+                return [{
+                    "tool": "windows_delete_file",
+                    "params": {"path": "", "scope": ext_dest},
+                    "risk": "HIGH",
+                    "error": str(exc),
+                }]
+            if not ops:
+                return [{
+                    "tool": "windows_delete_file",
+                    "params": {"path": "", "scope": ext_dest},
+                    "risk": "HIGH",
+                    "error": f"Please specify one or more {ext_dest.title()} targets to delete.",
+                }]
+            if len(ops) == 1 and ops[0]["tool"] == "windows_delete_dir" and not re.search(r'\bempty\b', text, re.I):
+                return [{
+                    "tool": "windows_delete_tree",
+                    "params": {"path": ops[0]["path"], "scope": ext_dest},
+                    "risk": "HIGH",
+                }]
+            return [
+                {"tool": op["tool"], "params": {"path": op["path"], "scope": ext_dest}, "risk": "HIGH"}
+                for op in ops
+            ]
+        if ext_dest is not None:
+            return [{
+                "tool": "delete_file",
+                "params": {"path": ""},
+                "risk": "HIGH",
+                "error": f"Unsupported destination '{ext_dest}': deletion is restricted to the workspace and authorized Windows roots (desktop, downloads).",
+            }]
         if not explicit_file and _looks_like_workspace_dir(raw_path):
             return [{"tool": "delete_dir", "params": {"path": raw_path}, "risk": "HIGH"}]
         return [{"tool": "delete_file", "params": {"path": raw_path}, "risk": "HIGH"}]
@@ -186,15 +249,19 @@ class JarvisDaemon:
                     }
                     self._emit_ticket_proposal(ticket)
                     rel_target = step.params.get("path") or step.params.get("dst") or ""
-                    canon_scope = (
-                        str((security.WORKSPACE_ROOT.resolve() / rel_target).resolve())
-                        if rel_target and not str(rel_target).startswith(("/", "\\")) and ".." not in str(rel_target)
-                        else f"workspace ({rel_target or 'root'})"
-                    )
+                    if step.tool in ("windows_mkdir", "windows_create_file", "windows_move_file"):
+                        canon_scope = f"Windows {str(step.params.get('scope', 'desktop')).title()}"
+                    else:
+                        canon_scope = (
+                            str((security.WORKSPACE_ROOT.resolve() / rel_target).resolve())
+                            if rel_target and not str(rel_target).startswith(("/", "\\")) and ".." not in str(rel_target)
+                            else f"workspace ({rel_target or 'root'})"
+                        )
                     pending_items.append({
                         "ticket_id": ticket.ticket_id,
                         "risk": ticket.risk,
                         "tool": step.tool,
+                        "description": step.description,
                         "scope": canon_scope,
                         "diff_preview": proposal["diff_preview"],
                     })
@@ -206,6 +273,7 @@ class JarvisDaemon:
                     "ticket_id": first["ticket_id"],
                     "risk": first["risk"],
                     "tool": first["tool"],
+                    "scope": first["scope"],
                     "diff_preview": first["diff_preview"],
                     "pending_tickets": pending_items,
                 }
@@ -226,7 +294,7 @@ class JarvisDaemon:
         return result
 
     def _precheck_privileged(self, tool: str, params: Dict[str, Any]) -> Optional[str]:
-        """Fail invalid directory deletion targets before execution."""
+        """Fail invalid directory/Windows deletion targets before execution."""
         if tool == "delete_dir":
             try:
                 security.validate_delete_dir(
@@ -236,10 +304,37 @@ class JarvisDaemon:
                 )
             except security.SecurityError as exc:
                 return str(exc)
+        elif tool == "windows_delete_dir":
+            try:
+                windows_adapter.validate_windows_delete_dir(
+                    str(params.get("path", "")),
+                    scope=str(params.get("scope", "desktop")),
+                )
+            except security.SecurityError as exc:
+                return str(exc)
+        elif tool == "windows_delete_file":
+            try:
+                windows_adapter.validate_windows_delete_file(
+                    str(params.get("path", "")),
+                    scope=str(params.get("scope", "desktop")),
+                )
+            except security.SecurityError as exc:
+                return str(exc)
+        elif tool == "windows_delete_tree":
+            try:
+                windows_adapter.validate_windows_delete_tree(
+                    str(params.get("path", "")),
+                    scope=str(params.get("scope", "desktop")),
+                )
+            except security.SecurityError as exc:
+                return str(exc)
         return None
 
     def _canon_scope(self, tool: str, params: Dict[str, Any]) -> str:
         rel = str(params.get("path") or params.get("dst") or "")
+        if tool in ("windows_delete_dir", "windows_delete_file", "windows_delete_tree"):
+            scope_label = f"Windows {str(params.get('scope', 'desktop')).title()}"
+            return f"{scope_label}/{rel}" if rel else scope_label
         if rel and not rel.startswith(("/", "\\")) and ".." not in rel.split("/"):
             return str((security.WORKSPACE_ROOT.resolve() / rel).resolve())
         return f"workspace ({rel or tool})"
@@ -274,6 +369,20 @@ class JarvisDaemon:
                 })
                 continue
 
+            manifest_preview = None
+            if tool == "windows_delete_tree":
+                try:
+                    manifest = windows_adapter.scan_windows_tree(
+                        str(params.get("path", "")),
+                        scope=str(params.get("scope", "desktop")),
+                    )
+                except security.SecurityError as exc:
+                    self.orchestrator.auditor.record("exec_denied", worker, f"{tool}({params}): {exc}", risk="HIGH")
+                    rejected_items.append({"tool": tool, "params": params, "status": "denied", "error": str(exc)})
+                    continue
+                params["manifest_hash"] = manifest["manifest_hash"]
+                manifest_preview = windows_adapter.format_delete_tree_preview(manifest)
+
             ticket = self.orchestrator.tickets.propose(
                 goal_hash=goal_hash,
                 worker=worker,
@@ -284,8 +393,8 @@ class JarvisDaemon:
             self._emit_ticket_proposal(ticket)
             self.orchestrator.auditor.record("ticket_proposed", worker, ticket.ticket_id, risk="HIGH")
             scope = self._canon_scope(tool, params)
-            preview = f"HIGH-RISK {tool}: {scope}"
-            if tool == "delete_dir":
+            preview = manifest_preview or f"HIGH-RISK {tool}: {scope}"
+            if tool in ("delete_dir", "windows_delete_dir"):
                 preview += " (empty directory only)"
             self._pending[ticket.ticket_id] = {
                 "goal_id": goal_id,
@@ -306,6 +415,17 @@ class JarvisDaemon:
                 "diff_preview": preview,
             })
             tickets_to_run.append((cmd, ticket))
+
+        # Dependency fail-closed for Windows deletion: if any child/target failed precheck,
+        # never propose or request approval for a dependent directory deletion.
+        has_win_delete = any(c["tool"] in ("windows_delete_dir", "windows_delete_file", "windows_delete_tree") for c in commands)
+        if has_win_delete and rejected_items:
+            for item in pending_items:
+                tid = item["ticket_id"]
+                self.orchestrator.tickets.deny(tid, actor="policy", reason="precheck_rejected")
+                self._pending.pop(tid, None)
+            pending_items.clear()
+            tickets_to_run.clear()
 
         if not pending_items:
             first_rej = rejected_items[0]
@@ -553,6 +673,39 @@ class JarvisDaemon:
             self.orchestrator.auditor.record("exec_ok", worker, ticket_id, risk="HIGH")
             return {"status": "ok", "result": res, "rollback_applied": False}
 
+        if tool in ("windows_delete_dir", "windows_delete_file", "windows_delete_tree"):
+            scope = str(params.get("scope", "desktop"))
+            if tool == "windows_delete_dir":
+                res = windows_adapter.windows_delete_dir(rel_path, scope=scope)
+            elif tool == "windows_delete_tree":
+                res = windows_adapter.windows_delete_tree(
+                    rel_path,
+                    expected_manifest_hash=str(params.get("manifest_hash", "")),
+                    scope=scope,
+                )
+            else:
+                res = windows_adapter.windows_delete_file(rel_path, scope=scope)
+            if not res.get("success"):
+                err = str(res.get("error", f"{tool} failed"))
+                status_out = "denied" if err.startswith("Security violation:") else "error"
+                self.orchestrator.auditor.record("exec_failed", worker, f"{ticket_id}: {err}", risk="HIGH")
+                return {"status": status_out, "error": err, "result": res, "rollback_applied": False}
+            verified = windows_adapter.verify_windows_result(tool, res)
+            if not verified:
+                self.orchestrator.auditor.record("exec_failed", worker, f"{ticket_id}: verification failed", risk="HIGH")
+                return {
+                    "status": "error",
+                    "error": f"Independent verification failed for {tool}: '{rel_path}'",
+                    "result": res,
+                    "rollback_applied": False,
+                }
+            ok = True if evaluator is None else bool(evaluator(res))
+            if not ok:
+                self.orchestrator.auditor.record("exec_rolled_back", worker, ticket_id, risk="HIGH")
+                return {"status": "rolled_back", "result": res, "rollback_applied": False}
+            self.orchestrator.auditor.record("exec_ok", worker, ticket_id, risk="HIGH")
+            return {"status": "ok", "result": res, "rollback_applied": False}
+
         return {"status": "denied", "error": f"Unsupported privileged tool: {tool}", "rollback_applied": False}
 
     def exec_pending(
@@ -571,7 +724,7 @@ class JarvisDaemon:
         tool = entry["tool"]
         params = entry["params"]
         worker = entry["worker"]
-        is_privileged = tool in ("delete_file", "delete_dir", "folder_access")
+        is_privileged = tool in ("delete_file", "delete_dir", "windows_delete_file", "windows_delete_dir", "windows_delete_tree", "folder_access")
 
         attempts = 0
         last_exec: Dict[str, Any] = {}

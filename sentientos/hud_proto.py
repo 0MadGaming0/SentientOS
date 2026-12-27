@@ -37,6 +37,7 @@ class HUDState:
     pending_risk: str = ""
     pending_operation: str = ""
     pending_scope: str = ""
+    proposed_operations: List[str] = field(default_factory=list)
     dry_run_diff: str = ""
 
 
@@ -67,6 +68,14 @@ def build_hud_state_from_result(
 
     active_agent = "verifier" if status in ("done", "rolled_back", "failed") else ("planner" if status == "pending_approval" else "worker")
 
+    pending_tickets = result.get("pending_tickets") or []
+    proposed_ops = [
+        str(item.get("description") or item.get("tool") or "")
+        for item in pending_tickets
+        if item.get("description") or item.get("tool")
+    ]
+    resolved_scope = str(result.get("scope") or (pending_tickets[0].get("scope") if pending_tickets else "") or "workspace")
+
     return HUDState(
         system_state="AWAITING_APPROVAL" if status == "pending_approval" else ("ONLINE" if status == "done" else status.upper()),
         current_goal=goal_text,
@@ -74,7 +83,7 @@ def build_hud_state_from_result(
         active_agent=active_agent,
         current_task=str(result.get("tool") or result.get("goal_id") or ""),
         completed_tasks=[str(result.get("goal_id", ""))] if status == "done" and result.get("goal_id") else [],
-        pending_tasks=[str(result.get("ticket_id", ""))] if status == "pending_approval" and result.get("ticket_id") else [],
+        pending_tasks=[str(t.get("ticket_id", "")) for t in pending_tickets] if status == "pending_approval" and pending_tickets else ([str(result.get("ticket_id", ""))] if status == "pending_approval" and result.get("ticket_id") else []),
         errors=errors,
         lifecycle_stage=stage,
         observation=f"status={status}",
@@ -86,7 +95,8 @@ def build_hud_state_from_result(
         pending_ticket_id=str(result.get("ticket_id", "")),
         pending_risk=str(result.get("risk", "")),
         pending_operation=str(result.get("tool", "")),
-        pending_scope="workspace",
+        pending_scope=resolved_scope,
+        proposed_operations=proposed_ops,
         dry_run_diff=str(result.get("diff_preview", "")),
     )
 
@@ -122,7 +132,11 @@ def render_hud_ansi(state: HUDState) -> str:
     if state.pending_ticket_id:
         lines.append(f"{amber}--- Security Ticket ---{reset}")
         lines.append(f"Ticket     : {state.pending_ticket_id}  |  Risk: {state.pending_risk or 'UNKNOWN'}")
-        lines.append(f"Operation  : {state.pending_operation}  |  Scope: {state.pending_scope}")
+        lines.append(f"Operation  : {state.pending_operation}  |  Scope: {state.pending_scope}  |  Approval: Required")
+        if state.proposed_operations:
+            lines.append("Proposed operations:")
+            for op in state.proposed_operations:
+                lines.append(f"  - {op}")
         if state.dry_run_diff:
             lines.append(f"{dim}Diff Preview:\n{state.dry_run_diff.strip()}{reset}")
     if state.errors:
@@ -160,8 +174,12 @@ def render_hud_rich(state: HUDState) -> str:
     if state.pending_ticket_id:
         sec_lines = [
             f"Ticket: {state.pending_ticket_id}  |  Risk: {state.pending_risk or 'UNKNOWN'}",
-            f"Operation: {state.pending_operation}  |  Scope: {state.pending_scope}",
+            f"Operation: {state.pending_operation}  |  Scope: {state.pending_scope}  |  Approval: Required",
         ]
+        if state.proposed_operations:
+            sec_lines.append("Proposed operations:")
+            for op in state.proposed_operations:
+                sec_lines.append(f"  - {op}")
         if state.dry_run_diff:
             sec_lines.append("Diff Preview:\n" + state.dry_run_diff.strip())
         console.print(Panel("\n".join(sec_lines), title="Security Approval Required", border_style="bright_yellow"))

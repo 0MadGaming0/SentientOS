@@ -115,7 +115,7 @@ def test_reject_outside_traversal_and_symlink_escapes(ws: Path, tmp_path: Path) 
         f"delete folder {outside.as_posix()}",
         "delete folder ../outside",
         "delete folder escape_link",
-        "delete folder demo on desktop",
+        "delete folder demo on documents",
     ):
         res = daemon.submit_goal(bad, approver=lambda _t: True)
         assert res["status"] == "denied", f"Expected denied for {bad!r}, got {res}"

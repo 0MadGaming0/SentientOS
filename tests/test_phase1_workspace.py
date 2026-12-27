@@ -123,12 +123,19 @@ def test_destination_resolution_rejects_external_and_scope_tampering(ws: Path) -
     assert p_ws.understood is True
     assert p_ws.steps[0].params["path"] == "demo"
 
-    # 3. Explicit Desktop rejected (never redirected into workspace)
+    # 3. Explicit Desktop routes to authorized Windows Desktop scope (never redirected into workspace)
     for phrase in ("create folder named demo on desktop", "create folder named demo in desktop"):
         p_desk = parse_command(phrase)
-        assert p_desk.understood is False
-        assert "unsupported destination" in p_desk.rejection_reason.lower()
-        assert "desktop" in p_desk.rejection_reason.lower()
+        assert p_desk.understood is True
+        assert p_desk.steps[0].tool == "windows_mkdir"
+        assert p_desk.steps[0].params["scope"] == "desktop"
+        assert not (ws / "demo").exists()
+
+    # 3b. Non-authorized external roots remain rejected (never redirected into workspace)
+    for phrase in ("create folder named demo on documents", "create folder named demo in pictures"):
+        p_ext = parse_command(phrase)
+        assert p_ext.understood is False
+        assert "unsupported destination" in p_ext.rejection_reason.lower()
         assert not (ws / "demo").exists()
 
     # 4. Approval ticket shows actual canonical destination

@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from sentientos import database as db
+from sentientos import windows_adapter
 from sentientos.planner import TaskPlan, TaskStep
 from sentientos.security import (
     SecurityError,
@@ -66,6 +67,10 @@ COMMAND_PRIMARY_TOOLS = {
     "system_status": "system_metrics",
     "show_policy": "fetch_policy",
     "show_help": "fetch_help",
+    "windows_mkdir": "windows_mkdir",
+    "windows_create_file": "windows_create_file",
+    "windows_move_file": "windows_move_file",
+    "windows_desktop_folder_and_file": "windows_create_file",
 }
 
 
@@ -343,6 +348,37 @@ def _dispatch_step(step: TaskStep, session_id: str, approval_token: Optional[str
             params.get("path", ""),
             params.get("content", ""),
         )
+
+    elif t == "windows_mkdir":
+        res = windows_adapter.windows_mkdir(params.get("path", ""), scope=str(params.get("scope", "desktop")))
+        if res.get("success") and not windows_adapter.verify_windows_result(t, res):
+            windows_adapter.recover_windows_operation(str(res.get("operation_id", "")))
+            return {"success": False, "error": "Verification failed for windows_mkdir; recovery attempted."}
+        return res
+
+    elif t == "windows_create_file":
+        res = windows_adapter.windows_create_file(
+            params.get("path", ""),
+            params.get("content", ""),
+            scope=str(params.get("scope", "desktop")),
+            overwrite=bool(params.get("overwrite", False)),
+        )
+        if res.get("success") and not windows_adapter.verify_windows_result(t, res):
+            windows_adapter.recover_windows_operation(str(res.get("operation_id", "")))
+            return {"success": False, "error": "Verification failed for windows_create_file; recovery attempted."}
+        return res
+
+    elif t == "windows_move_file":
+        res = windows_adapter.windows_move_file(
+            params.get("src", ""),
+            params.get("dst", ""),
+            scope=str(params.get("scope", "desktop")),
+            overwrite=bool(params.get("overwrite", False)),
+        )
+        if res.get("success") and not windows_adapter.verify_windows_result(t, res):
+            windows_adapter.recover_windows_operation(str(res.get("operation_id", "")))
+            return {"success": False, "error": "Verification failed for windows_move_file; recovery attempted."}
+        return res
 
     elif t == "human_approval":
         return {"success": True, "data": "Approval confirmed"}

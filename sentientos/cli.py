@@ -70,6 +70,27 @@ def handle_line(daemon: JarvisDaemon, line: str) -> bool:
                 res = submit_via_voice_or_text(daemon, captured.transcript, source=captured.source)
                 _print_json(res)
                 adapter.speak(f"Goal status: {res.get('status', 'unknown')}")
+        elif cmd in ("y", "yes", "n", "no") and daemon._pending:
+            pending_ids = sorted(daemon._pending.keys())
+            if len(pending_ids) == 1:
+                tid = pending_ids[0]
+                _print_json({
+                    "status": "approval_required",
+                    "message": (
+                        f"Pending ticket '{tid}' requires explicit confirmation. "
+                        f"Run: approve {tid} && exec {tid} (or deny {tid})."
+                    ),
+                    "pending_tickets": pending_ids,
+                })
+            else:
+                _print_json({
+                    "status": "ambiguous_approval",
+                    "message": (
+                        f"Multiple tickets pending ({len(pending_ids)}). "
+                        "Specify the exact ticket with: approve <ticket_id> / exec <ticket_id> / deny <ticket_id>."
+                    ),
+                    "pending_tickets": pending_ids,
+                })
         else:
             _print_json(submit_via_voice_or_text(daemon, text, source="text"))
     except (SecurityError, MemoryGovernanceError, ValueError) as exc:
@@ -90,6 +111,8 @@ def run_hud_loop(
     output_fn("Commands: <goal>, 'voice'/'ptt', 'status', 'quit'")
 
     while True:
+        source = "text"
+        goal_text = ""
         try:
             raw = input_fn("sentient-hud> ").strip()
         except (EOFError, KeyboardInterrupt):
@@ -103,7 +126,14 @@ def run_hud_loop(
             output_fn(json.dumps({"daemon": daemon.status(), "voice": adapter.status()}, indent=2, sort_keys=True, default=str))
             continue
 
-        source = "text"
+        if raw.lower() in ("y", "yes", "n", "no") and daemon._pending:
+            pending_ids = sorted(daemon._pending.keys())
+            output_fn(
+                f"[hud] Ambiguous '{raw}' ignored. Pending tickets: {', '.join(pending_ids)}. "
+                "Use explicit approve/deny/exec with ticket ID."
+            )
+            continue
+
         goal_text = raw
         if raw.lower() in ("voice", "ptt"):
             captured = adapter.push_to_talk()
