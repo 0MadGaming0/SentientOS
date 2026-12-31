@@ -39,6 +39,7 @@ class HUDState:
     pending_scope: str = ""
     proposed_operations: List[str] = field(default_factory=list)
     dry_run_diff: str = ""
+    workflow_suggestions: List[str] = field(default_factory=list)
 
 
 def build_hud_state_from_result(
@@ -76,6 +77,17 @@ def build_hud_state_from_result(
     ]
     resolved_scope = str(result.get("scope") or (pending_tickets[0].get("scope") if pending_tickets else "") or "workspace")
 
+    fc = result.get("failure_classification")
+    recovery_label = "triggered" if "RECOVER" in trace or rollback == "applied" else "none"
+    if isinstance(fc, dict) and fc.get("category"):
+        recovery_label = f"{recovery_label} ({fc['category']})"
+
+    wf_suggestions = [
+        f"{s.get('workflow_id')} (v{s.get('version', 1)}, score={s.get('score', 0)}): {s.get('match_reason', '')}"
+        for s in (result.get("workflow_suggestions") or [])
+        if isinstance(s, dict) and s.get("workflow_id")
+    ]
+
     return HUDState(
         system_state="AWAITING_APPROVAL" if status == "pending_approval" else ("ONLINE" if status == "done" else status.upper()),
         current_goal=goal_text,
@@ -88,7 +100,7 @@ def build_hud_state_from_result(
         lifecycle_stage=stage,
         observation=f"status={status}",
         verification="passed" if status == "done" else ("pending" if status == "pending_approval" else "not_passed"),
-        recovery="triggered" if "RECOVER" in trace or rollback == "applied" else "none",
+        recovery=recovery_label,
         rollback=rollback,
         learning="recorded" if status in ("done", "rolled_back", "denied") else "pending",
         input_mode=input_mode,
@@ -98,6 +110,7 @@ def build_hud_state_from_result(
         pending_scope=resolved_scope,
         proposed_operations=proposed_ops,
         dry_run_diff=str(result.get("diff_preview", "")),
+        workflow_suggestions=wf_suggestions,
     )
 
 
@@ -139,6 +152,10 @@ def render_hud_ansi(state: HUDState) -> str:
                 lines.append(f"  - {op}")
         if state.dry_run_diff:
             lines.append(f"{dim}Diff Preview:\n{state.dry_run_diff.strip()}{reset}")
+    if state.workflow_suggestions:
+        lines.append("Workflow suggestions (approval required to reuse):")
+        for s in state.workflow_suggestions:
+            lines.append(f"  - {s}")
     if state.errors:
         lines.append("Errors     : " + "; ".join(state.errors))
     return "\n".join(lines)
@@ -183,6 +200,15 @@ def render_hud_rich(state: HUDState) -> str:
         if state.dry_run_diff:
             sec_lines.append("Diff Preview:\n" + state.dry_run_diff.strip())
         console.print(Panel("\n".join(sec_lines), title="Security Approval Required", border_style="bright_yellow"))
+
+    if state.workflow_suggestions:
+        console.print(
+            Panel(
+                "\n".join(state.workflow_suggestions),
+                title="Workflow Suggestions (Approval Required)",
+                border_style="cyan",
+            )
+        )
 
     if state.errors:
         console.print(Panel("\n".join(state.errors), title="Errors", border_style="red"))

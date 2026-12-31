@@ -21,10 +21,17 @@ from sentientos.agents import (
     snapshot_file,
 )
 from sentientos.bridge import encode_com1_frame, make_frame, sha256_hex, verify_audit_chain
+from sentientos.coordinator import DependencyCoordinator, TaskResult, TaskState
 from sentientos.lifecycle import run_closed_loop
 from sentientos.llm_router import LLMRouter
-from sentientos.memory import GovernedMemory
+from sentientos.memory import GovernedMemory, WorkflowMemory
 from sentientos.planner import _detect_external_destination, _extract_windows_delete_targets, extract_delete_dir_targets
+from sentientos.recovery import (
+    classify_failure,
+    evaluate_retry_policy,
+    record_recovery_memory,
+    sanitize_error_text,
+)
 
 _DELETE_RE = re.compile(r"^(?:delete|remove|rm)\s+(?:(file)\s+)?(.+?)\s*$", re.I)
 _DELETE_DIR_RE = re.compile(
@@ -165,11 +172,14 @@ class JarvisDaemon:
         orchestrator: Optional[HybridOrchestrator] = None,
         memory: Optional[GovernedMemory] = None,
         router: Optional[LLMRouter] = None,
+        workflows: Optional[WorkflowMemory] = None,
     ) -> None:
         self.router = router or LLMRouter.from_env()
         self.orchestrator = orchestrator or HybridOrchestrator(router=self.router)
         self.memory = memory or GovernedMemory()
+        self.workflows = workflows or WorkflowMemory(governed_memory=self.memory)
         self._pending: Dict[str, Dict[str, Any]] = {}
+        self._coordinators: Dict[str, DependencyCoordinator] = {}
         self.bridge_frames: List[Dict[str, Any]] = []
 
     def _emit_frame(self, frame_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -228,10 +238,14 @@ class JarvisDaemon:
                 max_retries=max_retries,
             )
 
-        # Standard Track A closed-loop path
+        # Standard Track A closed-loop path (unified DependencyCoordinator)
         if approver is None:
-            # Interactive/deferred mode: propose without auto-approving mutations
-            prop = self.orchestrator.propose_goal(goal_text, session_id=session_id)
+            suggestions = self.suggest_workflows(goal_text)
+            # Interactive/deferred mode: run READY reads and propose only READY mutations
+            prop = self.orchestrator.coordinate_goal(goal_text, session_id=session_id, approver=None)
+            coord = prop.get("coordinator")
+            if isinstance(coord, DependencyCoordinator):
+                self._coordinators[goal_id] = coord
             if prop["status"] == "pending_approval":
                 pending_items: List[Dict[str, Any]] = []
                 for proposal in prop["proposals"]:
@@ -246,6 +260,7 @@ class JarvisDaemon:
                         "worker": self.orchestrator.writer.name,
                         "ticket": ticket,
                         "diff_preview": proposal["diff_preview"],
+                        "step_id": step.step_id,
                     }
                     self._emit_ticket_proposal(ticket)
                     rel_target = step.params.get("path") or step.params.get("dst") or ""
@@ -259,6 +274,7 @@ class JarvisDaemon:
                         )
                     pending_items.append({
                         "ticket_id": ticket.ticket_id,
+                        "step_id": step.step_id,
                         "risk": ticket.risk,
                         "tool": step.tool,
                         "description": step.description,
@@ -267,7 +283,7 @@ class JarvisDaemon:
                     })
                 first = pending_items[0]
                 self.memory.put("task_state", goal_id, "pending_approval")
-                return {
+                out_pending: Dict[str, Any] = {
                     "goal_id": goal_id,
                     "status": "pending_approval",
                     "ticket_id": first["ticket_id"],
@@ -276,9 +292,15 @@ class JarvisDaemon:
                     "scope": first["scope"],
                     "diff_preview": first["diff_preview"],
                     "pending_tickets": pending_items,
+                    "summary": prop.get("summary"),
                 }
+                if suggestions:
+                    out_pending["workflow_suggestions"] = suggestions
+                return out_pending
             self.memory.put("task_state", goal_id, prop["status"])
             self.memory.put("episodic", goal_id, {"goal": goal_text, "status": prop["status"]})
+            if suggestions:
+                prop["workflow_suggestions"] = suggestions
             return prop
 
         result = run_closed_loop(
@@ -568,7 +590,24 @@ class JarvisDaemon:
 
     def deny(self, ticket_id: str, actor: str = "human", reason: str = "denied") -> Dict[str, Any]:
         t = self.orchestrator.tickets.deny(ticket_id, actor=actor, reason=reason)
-        self._pending.pop(ticket_id, None)
+        entry = self._pending.pop(ticket_id, None)
+        if entry is not None:
+            coord = self._coordinators.get(entry.get("goal_id", ""))
+            step_id = entry.get("step_id")
+            if coord is not None and isinstance(step_id, int):
+                rec = coord.get(step_id)
+                if rec.state == TaskState.AWAITING_APPROVAL:
+                    coord.transition(
+                        step_id,
+                        TaskState.DENIED,
+                        result=TaskResult(
+                            task_id=step_id,
+                            status=TaskState.DENIED.value,
+                            verification_status="skipped",
+                            error_category="approval_denied",
+                            error=reason,
+                        ),
+                    )
         self._emit_frame(
             "ticket_decision",
             {"ticket_id": t.ticket_id, "decision": "DENIED", "actor": actor, "reason": reason},
@@ -597,6 +636,27 @@ class JarvisDaemon:
         except security.SecurityError as exc:
             self.orchestrator.auditor.record("exec_denied", worker, f"{ticket_id}: {exc}", risk="HIGH")
             return {"status": "denied", "error": str(exc), "rollback_applied": False}
+
+        # Route all state-changing privileged tools through security.authorize_tool_invocation()
+        # as the second independent Security Gateway gate (after CapabilityTicketStore).
+        if tool in security.STATE_CHANGING_TOOLS:
+            try:
+                gw_token = security.create_approval_ticket(
+                    session_id="daemon",
+                    task_id=goal_hash[:12],
+                    step_id=1,
+                    action=tool,
+                    params=params,
+                )
+                security.authorize_tool_invocation(
+                    tool_name=tool,
+                    params=params,
+                    session_id="daemon",
+                    approval_token=gw_token,
+                )
+            except security.SecurityError as exc:
+                self.orchestrator.auditor.record("exec_denied", worker, f"{ticket_id}: {exc}", risk="HIGH")
+                return {"status": "denied", "error": str(exc), "rollback_applied": False}
 
         rel_path = params.get("path", "")
         if tool == "delete_dir":
@@ -728,10 +788,15 @@ class JarvisDaemon:
 
         attempts = 0
         last_exec: Dict[str, Any] = {}
-        while attempts <= max_retries:
+        last_classification = None
+        last_decision = None
+        step_id = entry.get("step_id")
+        eff_step_id = step_id if isinstance(step_id, int) else 1
+        while True:
             attempts += 1
             if attempts > 1:
-                # Error backtracking: issue a fresh approved ticket instead of replaying a consumed nonce
+                # Error backtracking: issue a fresh policy-scoped ticket instead of
+                # replaying a consumed nonce or spoofing actor='human'.
                 retry_t = self.orchestrator.tickets.propose(
                     goal_hash=goal_hash,
                     worker=worker,
@@ -739,7 +804,7 @@ class JarvisDaemon:
                     params=params,
                     risk="HIGH" if is_privileged else None,
                 )
-                self.orchestrator.tickets.approve(retry_t.ticket_id, actor="human", reason=f"retry-{attempts}")
+                self.orchestrator.tickets.approve(retry_t.ticket_id, actor="policy", reason=f"bounded-retry-{attempts}")
                 tid = retry_t.ticket_id
             else:
                 tid = ticket_id
@@ -757,18 +822,180 @@ class JarvisDaemon:
 
             if last_exec["status"] == "ok":
                 break
-            if last_exec["status"] == "denied":
-                # Do not retry security/approval denials
-                break
 
-            self.memory.put(
-                "failure_recovery",
-                f"{goal_id}:{attempts}",
-                {"status": last_exec["status"], "rollback_applied": last_exec.get("rollback_applied", False)},
+            err_msg = str(
+                last_exec.get("error")
+                or (last_exec.get("result", {}).get("error") if isinstance(last_exec.get("result"), dict) else "")
             )
+            rb_applied = bool(last_exec.get("rollback_applied", False))
+            rb_verified = bool(last_exec.get("rollback_verified", rb_applied))
+            cls = classify_failure(
+                eff_step_id,
+                str(last_exec.get("status", "failed")),
+                error=err_msg,
+                rollback_applied=rb_applied,
+                verification_status="failed" if last_exec["status"] != "denied" else "",
+                tool=tool,
+            )
+            decision = evaluate_retry_policy(
+                cls,
+                idempotent=False,
+                attempts=attempts,
+                max_retries=max_retries,
+                already_succeeded=False,
+                recovery_verified=rb_verified,
+                is_mutation=tool in security.STATE_CHANGING_TOOLS,
+            )
+            last_classification = cls.to_dict()
+            last_decision = decision.to_dict()
+            record_recovery_memory(
+                self.memory,
+                key=f"{goal_id}:{attempts}",
+                classification=cls,
+                decision=decision,
+                attempts=attempts,
+                recovery_succeeded=rb_applied,
+                verification_status="passed" if rb_verified else "failed",
+            )
+            if not decision.retry:
+                break
 
         self._pending.pop(ticket_id, None)
         final_status = "done" if last_exec.get("status") == "ok" else last_exec.get("status", "failed")
+        next_pending: List[Dict[str, Any]] = []
+        coord = self._coordinators.get(goal_id)
+        step_id = entry.get("step_id")
+        if coord is not None and isinstance(step_id, int):
+            rec = coord.get(step_id)
+            if rec.state == TaskState.AWAITING_APPROVAL:
+                if final_status == "denied":
+                    coord.transition(
+                        step_id,
+                        TaskState.DENIED,
+                        result=TaskResult(
+                            task_id=step_id,
+                            status=TaskState.DENIED.value,
+                            verification_status="skipped",
+                            error_category="security_denied",
+                            error=str(last_exec.get("error", "")),
+                            attempts=attempts,
+                        ),
+                    )
+                else:
+                    coord.transition(step_id, TaskState.RUNNING)
+                    coord.transition(step_id, TaskState.VERIFYING)
+                    if final_status == "done":
+                        raw_inner = last_exec.get("result")
+                        coord.transition(
+                            step_id,
+                            TaskState.COMPLETED,
+                            result=TaskResult(
+                                task_id=step_id,
+                                status=TaskState.COMPLETED.value,
+                                output=raw_inner.get("data") if isinstance(raw_inner, dict) else None,
+                                verification_status="passed",
+                                operation_id=str(raw_inner.get("operation_id") or "") if isinstance(raw_inner, dict) else "",
+                                attempts=attempts,
+                            ),
+                        )
+                    else:
+                        coord.transition(
+                            step_id,
+                            TaskState.FAILED,
+                            result=TaskResult(
+                                task_id=step_id,
+                                status=TaskState.FAILED.value,
+                                verification_status="failed",
+                                error_category=str(final_status),
+                                error=str(last_exec.get("error", "")),
+                                rollback_applied=bool(last_exec.get("rollback_applied", False)),
+                                attempts=attempts,
+                            ),
+                        )
+            # Advance any newly READY read-only checks and propose tickets only for
+            # newly READY dependent mutations (never pre-approve an entire DAG).
+            while True:
+                ready_list = coord.ready_tasks()
+                if not ready_list:
+                    break
+                progressed_read = False
+                for ready_rec in ready_list:
+                    r_step = ready_rec.step
+                    if r_step.tool == "human_approval":
+                        coord.transition(r_step.step_id, TaskState.RUNNING)
+                        coord.transition(r_step.step_id, TaskState.VERIFYING)
+                        coord.transition(
+                            r_step.step_id,
+                            TaskState.COMPLETED,
+                            result=TaskResult(
+                                task_id=r_step.step_id,
+                                status=TaskState.COMPLETED.value,
+                                output={"placeholder": True},
+                                verification_status="passed",
+                                attempts=1,
+                            ),
+                        )
+                        progressed_read = True
+                        break
+                    if r_step.tool in security.STATE_CHANGING_TOOLS:
+                        proposal = self.orchestrator._propose_ticket_for_step(goal_hash, r_step)
+                        r_ticket = proposal["ticket"]
+                        ready_rec.ticket_id = r_ticket.ticket_id
+                        coord.transition(r_step.step_id, TaskState.AWAITING_APPROVAL)
+                        self._pending[r_ticket.ticket_id] = {
+                            "goal_id": goal_id,
+                            "goal_hash": goal_hash,
+                            "goal_text": entry["goal_text"],
+                            "tool": r_step.tool,
+                            "params": dict(r_step.params),
+                            "worker": self.orchestrator.writer.name,
+                            "ticket": r_ticket,
+                            "diff_preview": proposal["diff_preview"],
+                            "step_id": r_step.step_id,
+                        }
+                        self._emit_ticket_proposal(r_ticket)
+                        next_pending.append({
+                            "ticket_id": r_ticket.ticket_id,
+                            "step_id": r_step.step_id,
+                            "risk": r_ticket.risk,
+                            "tool": r_step.tool,
+                            "description": r_step.description,
+                            "diff_preview": proposal["diff_preview"],
+                        })
+                    else:
+                        coord.transition(r_step.step_id, TaskState.RUNNING)
+                        r_res = self.orchestrator.reader.execute_read(r_step.tool, r_step.params)
+                        coord.transition(r_step.step_id, TaskState.VERIFYING)
+                        ver = self.orchestrator.auditor.verify_step(r_step, r_res)
+                        if ver.passed:
+                            coord.transition(
+                                r_step.step_id,
+                                TaskState.COMPLETED,
+                                result=TaskResult(
+                                    task_id=r_step.step_id,
+                                    status=TaskState.COMPLETED.value,
+                                    output=r_res.get("data"),
+                                    verification_status="passed",
+                                    attempts=1,
+                                ),
+                            )
+                        else:
+                            coord.transition(
+                                r_step.step_id,
+                                TaskState.FAILED,
+                                result=TaskResult(
+                                    task_id=r_step.step_id,
+                                    status=TaskState.FAILED.value,
+                                    verification_status="failed",
+                                    error_category="read_verification_failed",
+                                    error=ver.reason,
+                                    attempts=1,
+                                ),
+                            )
+                        progressed_read = True
+                        break
+                if not progressed_read:
+                    break
         raw_result = last_exec.get("result", last_exec.get("error", ""))
         hashable_result = (
             {k: v for k, v in raw_result.items() if k != "snapshot"}
@@ -779,7 +1006,7 @@ class JarvisDaemon:
             "exec_result",
             {
                 "goal_id": goal_id,
-                "step_id": 1,
+                "step_id": step_id if isinstance(step_id, int) else 1,
                 "worker": worker,
                 "tool": tool,
                 "status": "ok" if final_status == "done" else ("denied" if final_status == "denied" else ("rolled_back" if final_status == "rolled_back" else "error")),
@@ -790,12 +1017,21 @@ class JarvisDaemon:
         self.memory.put("task_state", goal_id, final_status)
         self.memory.put("execution_history", goal_id, {"status": final_status, "attempts": attempts})
         self.memory.put("episodic", goal_id, {"goal": entry["goal_text"], "status": final_status, "attempts": attempts})
-        return {
+        out: Dict[str, Any] = {
             "goal_id": goal_id,
             "status": final_status,
             "attempts": attempts,
             "result": last_exec,
         }
+        if next_pending:
+            out["next_pending_tickets"] = next_pending
+        if coord is not None:
+            out["summary"] = coord.summary()
+        if last_classification is not None:
+            out["failure_classification"] = last_classification
+        if last_decision is not None:
+            out["recovery_decision"] = last_decision
+        return out
 
     # ── Governed preferences ─────────────────────────────────────────────────
 
@@ -820,6 +1056,69 @@ class JarvisDaemon:
 
     def get_preference(self, key: str) -> Any:
         return self.memory.get("user_preferences", key)
+
+    # ── User-controlled persistent workflow memory (P3.4) ────────────────────
+
+    def suggest_workflows(self, goal_text: str, max_results: int = 3) -> List[Dict[str, Any]]:
+        return [m.to_suggestion_dict() for m in self.workflows.retrieve_candidates(goal_text, max_results=max_results)]
+
+    def save_workflow(
+        self,
+        goal_text: str,
+        plan: Any,
+        coord_summary: Dict[str, Any],
+        *,
+        verification_passed: bool,
+        user_approved: bool,
+        actor: str = "human",
+    ) -> Dict[str, Any]:
+        rec = self.workflows.save_workflow(
+            goal_text,
+            plan,
+            coord_summary,
+            verification_passed=verification_passed,
+            user_approved=user_approved,
+            actor=actor,
+        )
+        return rec.to_summary_dict()
+
+    def list_workflows(self, include_disabled: bool = True, include_forgotten: bool = False) -> List[Dict[str, Any]]:
+        return [
+            wf.to_summary_dict()
+            for wf in self.workflows.list_workflows(
+                include_disabled=include_disabled,
+                include_forgotten=include_forgotten,
+            )
+        ]
+
+    def set_workflow_enabled(self, workflow_id: str, enabled: bool, actor: str = "human") -> bool:
+        return self.workflows.set_enabled(workflow_id, enabled, actor=actor)
+
+    def forget_workflow(self, workflow_id: str, reason: str = "user_requested", actor: str = "human") -> bool:
+        return self.workflows.forget_workflow(workflow_id, reason=reason, actor=actor)
+
+    def reuse_workflow(
+        self,
+        workflow_id: str,
+        *,
+        user_approved: bool,
+        session_id: str = "cli",
+        approver: Optional[Callable[[Any], bool]] = None,
+        evaluator: Optional[Callable[[Dict[str, Any]], bool]] = None,
+        max_retries: int = 1,
+        actor: str = "human",
+    ) -> Dict[str, Any]:
+        """Revalidate and execute a saved workflow using fresh approval tickets."""
+        plan = self.workflows.prepare_reuse(workflow_id, user_approved=user_approved, actor=actor)
+        return self.orchestrator.coordinate_goal(
+            goal_text=plan.command,
+            session_id=session_id,
+            approver=approver,
+            evaluator=evaluator,
+            max_retries=max_retries,
+            plan=plan,
+            memory=self.memory,
+        )
 
     # ── Status & COM1 telemetry ──────────────────────────────────────────────
 

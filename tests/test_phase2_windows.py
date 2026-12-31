@@ -385,13 +385,13 @@ def test_desktop_demo_folder_and_file_closed_loop_and_hud(fake_win: FakeWindowsB
     prop = daemon.submit_goal(goal)
     assert prop["status"] == "pending_approval"
     assert prop["scope"] == "Windows Desktop"
-    assert len(prop["pending_tickets"]) == 2
+    assert len(prop["pending_tickets"]) == 1
+    assert prop["pending_tickets"][0]["tool"] == "windows_mkdir"
 
     hud = render_hud(build_hud_state_from_result(goal, prop), prefer_rich=False)
     assert "Windows Desktop" in hud
     assert "Approval: Required" in hud
     assert "Create Desktop/SentientOS Demo/" in hud
-    assert "Create Desktop/SentientOS Demo/hello.txt" in hud
 
     mem = GovernedMemory()
     res = run_closed_loop(goal, memory=mem, approver=lambda _t: True, router=LLMRouter.from_env(env={}))
@@ -527,7 +527,8 @@ def test_multistep_natural_language_desktop_inside_the_folder(fake_win: FakeWind
     prop = daemon.submit_goal(goal)
     assert prop["status"] == "pending_approval"
     assert prop["scope"] == "Windows Desktop"
-    assert len(prop["pending_tickets"]) == 2
+    assert len(prop["pending_tickets"]) == 1
+    assert prop["pending_tickets"][0]["tool"] == "windows_mkdir"
     # Nothing executed before approval
     assert "Test" not in fake_win.dirs
     assert "Test/hello.txt" not in fake_win.files

@@ -165,7 +165,10 @@ def run_hud_loop(
                     outcomes.append({"status": "denied", "error": rj.get("error", "")})
                     output_fn(f"[hud] Rejected before execution: {rj.get('error', '')}")
 
-                for item in queue:
+                idx = 0
+                while idx < len(queue):
+                    item = queue[idx]
+                    idx += 1
                     tid = item["ticket_id"]
                     ok = prompt_approval(
                         ticket_id=tid,
@@ -179,6 +182,9 @@ def run_hud_loop(
                         daemon.approve(tid, actor="human", reason="hud_approved")
                         exec_res = daemon.exec_pending(tid)
                         outcomes.append(exec_res)
+                        for next_item in exec_res.get("next_pending_tickets") or []:
+                            if all(existing["ticket_id"] != next_item["ticket_id"] for existing in queue):
+                                queue.append(next_item)
                         state = build_hud_state_from_result(goal_text, exec_res, input_mode=source)
                         output_fn(render_hud(state))
                         if exec_res.get("status") != "done" and not is_independent_multi:

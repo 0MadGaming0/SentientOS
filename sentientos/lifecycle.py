@@ -57,98 +57,54 @@ def run_closed_loop(
         mem.put("episodic", f"{goal_id}:reject", {"goal": goal_text, "reason": plan.rejection_reason})
         return {"goal_id": goal_id, "status": "failed", "trace": trace, "reason": plan.rejection_reason}
 
+    # DECOMPOSE & ALLOCATE via unified DependencyCoordinator
     trace.append("DECOMPOSE")
     mem.put("task_state", goal_id, "DECOMPOSE")
 
-    # ALLOCATE
-    trace.append("ALLOCATE")
-    prop = orch.propose_goal(goal_text, session_id=session_id)
-
-    # Read-only path
-    if prop["status"] != "pending_approval":
-        trace.extend(["SECURE", "EXECUTE", "OBSERVE", "EVALUATE", "LEARN"])
-        ok = prop["status"] == "done" and (True if evaluator is None else bool(evaluator(prop)))
-        final_status = "done" if ok else "failed"
-        mem.put("task_state", goal_id, final_status)
-        mem.put("execution_history", goal_id, {"status": final_status, "mode": "read"})
-        mem.put("episodic", goal_id, {"goal": goal_text, "status": final_status})
-        return {"goal_id": goal_id, "status": final_status, "trace": trace, "result": prop}
-
-    # State-changing path: SECURE -> EXECUTE -> OBSERVE -> EVALUATE -> (RECOVER) -> LEARN
-    trace.append("SECURE")
-    proposals = prop["proposals"]
-    if not proposals:
-        trace.extend(["EVALUATE", "LEARN"])
-        return {"goal_id": goal_id, "status": "failed", "trace": trace, "reason": "No executable proposals."}
-
-    # Fail-closed approval check for every proposed step before mutating state
-    for item in proposals:
-        ticket = item["ticket"]
-        approved = False if approver is None else bool(approver(ticket))
-        if not approved:
-            for p_rem in proposals:
-                if p_rem["ticket"].state == "PENDING":
-                    orch.tickets.deny(p_rem["ticket"].ticket_id, actor="policy", reason="not_approved")
-            trace.extend(["EVALUATE", "LEARN"])
-            mem.put("task_state", goal_id, "denied")
-            mem.put("failure_recovery", goal_id, {"reason": "denied", "recovered": False})
-            return {"goal_id": goal_id, "status": "denied", "trace": trace, "ticket_id": ticket.ticket_id}
-        orch.tickets.approve(ticket.ticket_id, actor="human")
-
-    step_results: List[Dict[str, Any]] = []
-    total_attempts = 0
-    last_exec: Dict[str, Any] = {}
-    overall_status = "done"
-
-    for item in proposals:
-        step = item["step"]
-        ticket = item["ticket"]
-        attempts = 0
-        last_exec = {}
-        while attempts <= max_retries:
-            attempts += 1
-            total_attempts += 1
-            trace.append("EXECUTE")
-            if attempts > 1:
-                # Re-issue a fresh approved ticket for retry (never replay consumed nonce)
-                retry_t = orch.tickets.propose(goal_hash, orch.writer.name, step.tool, step.params)
-                orch.tickets.approve(retry_t.ticket_id, actor="human", reason=f"retry-{attempts}")
-                tid = retry_t.ticket_id
-            else:
-                tid = ticket.ticket_id
-
-            last_exec = orch.exec_ticket(
-                ticket_id=tid,
-                goal_hash=goal_hash,
-                tool=step.tool,
-                params=step.params,
-                evaluator=evaluator,
-            )
-            trace.append("OBSERVE")
-            trace.append("EVALUATE")
-            if last_exec["status"] == "ok":
-                break
-            trace.append("RECOVER")
-            mem.put("failure_recovery", f"{goal_id}:{step.step_id}:{attempts}", {
-                "status": last_exec["status"],
-                "rollback_applied": last_exec.get("rollback_applied", False),
-            })
-
-        step_results.append({"step_id": step.step_id, "tool": step.tool, "exec": last_exec})
-        if last_exec.get("status") != "ok":
-            overall_status = last_exec.get("status", "failed")
-            break
-
+    # Fail-closed default approver for batch closed-loop mode
+    effective_approver = approver if approver is not None else (lambda _ticket: False)
+    coord_res = orch.coordinate_goal(
+        goal_text=goal_text,
+        session_id=session_id,
+        approver=effective_approver,
+        evaluator=evaluator,
+        max_retries=max_retries,
+        plan=plan,
+    )
+    trace.extend(coord_res.get("trace", []))
     trace.append("LEARN")
-    final_status = overall_status
+
+    final_status = coord_res["status"]
+    total_attempts = int(coord_res.get("attempts", 0))
+    step_results = coord_res.get("steps", [])
+
+    # Record recovery events in governed memory
+    for sr in step_results:
+        ex = sr.get("exec", {})
+        if ex.get("status") in ("rolled_back", "failed", "error"):
+            mem.put("failure_recovery", f"{goal_id}:{sr['step_id']}", {
+                "status": ex.get("status"),
+                "rollback_applied": bool(ex.get("rollback_applied", False)),
+            })
+    if final_status == "denied":
+        mem.put("failure_recovery", goal_id, {"reason": "denied", "recovered": False})
+
     mem.put("task_state", goal_id, final_status)
     mem.put("execution_history", goal_id, {"status": final_status, "attempts": total_attempts, "steps": len(step_results)})
     mem.put("episodic", goal_id, {"goal": goal_text, "status": final_status, "attempts": total_attempts})
-    return {
+
+    out: Dict[str, Any] = {
         "goal_id": goal_id,
         "status": final_status,
         "attempts": total_attempts,
         "trace": trace,
-        "result": last_exec,
+        "result": coord_res.get("result") or coord_res,
         "steps": step_results,
+        "summary": coord_res.get("summary"),
+        "coordinator": coord_res.get("coordinator"),
     }
+    if coord_res.get("ticket_id"):
+        out["ticket_id"] = coord_res["ticket_id"]
+    if coord_res.get("reason"):
+        out["reason"] = coord_res["reason"]
+    return out

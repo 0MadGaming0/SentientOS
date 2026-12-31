@@ -21,8 +21,34 @@ from typing import Any, Callable, Dict, List, Optional, Set
 from sentientos import security
 from sentientos import windows_adapter
 from sentientos.bridge import GENESIS_HASH, canonical_json, make_frame, sha256_hex
+from sentientos.coordinator import (
+    DependencyCoordinator,
+    TaskRecord,
+    TaskResult,
+    TaskState,
+    VerificationResult,
+    to_bridge_step_status,
+)
 from sentientos.llm_router import LLMRouter
-from sentientos.planner import TaskPlan, TaskStep, parse_command
+from sentientos.recovery import (
+    FailureCategory,
+    classify_failure,
+    evaluate_retry_policy,
+    plan_compensations,
+    record_recovery_memory,
+    sanitize_error_text,
+    validate_snapshot_for_target,
+    verify_restored_snapshot,
+)
+from sentientos.planner import (
+    PlanValidationError,
+    TaskPlan,
+    TaskStep,
+    build_planning_prompt,
+    parse_command,
+    parse_llm_plan_response,
+    validate_plan,
+)
 from sentientos.tools import (
     tool_create_file,
     tool_delete_dir,
@@ -308,12 +334,35 @@ class PlannerReaderWorker:
         if self._model_adapter is not None:
             candidate = self._model_adapter(goal_text)
             if isinstance(candidate, TaskPlan) and candidate.understood and candidate.steps:
-                return candidate
+                if not validate_plan(candidate):
+                    return candidate
+
         if self._router is not None:
-            # Advisory only: routed output must still pass deterministic parse_command
-            # and all CapabilityTicketStore / security gateway checks.
-            _ = self._router.propose_note("planner", goal_text)
-        return parse_command(goal_text)
+            # Advisory only: LLM JSON output is untrusted and must pass strict
+            # schema, DAG, allowlist, worker, and scope validation before use.
+            res = self._router.complete(
+                "planner",
+                build_planning_prompt(goal_text),
+                fallback=None,
+            )
+            if not res.get("used_fallback") and str(res.get("text", "")).strip():
+                try:
+                    return parse_llm_plan_response(str(res["text"]), goal_text)
+                except PlanValidationError:
+                    pass
+
+        fallback_plan = parse_command(goal_text)
+        if fallback_plan.understood and fallback_plan.steps:
+            errors = validate_plan(fallback_plan)
+            if errors:
+                return TaskPlan(
+                    command=fallback_plan.command,
+                    steps=[],
+                    understood=False,
+                    rejection_reason="Plan validation failed: " + "; ".join(errors),
+                    source="deterministic",
+                )
+        return fallback_plan
 
     def execute_read(self, tool: str, params: Dict[str, Any]) -> Dict[str, Any]:
         if tool not in self.capabilities:
@@ -611,6 +660,29 @@ class VerifierAuditorWorker:
             return windows_adapter.verify_windows_result(tool, result)
         return True
 
+    def verify_step(self, step: TaskStep, result: Dict[str, Any]) -> VerificationResult:
+        """Independently inspect actual state and return a structured VerificationResult."""
+        if not isinstance(result, dict):
+            return VerificationResult(passed=False, reason="Result must be a dict.", inspected=False)
+        if not result.get("success"):
+            return VerificationResult(
+                passed=False,
+                reason=str(result.get("error") or f"Tool '{step.tool}' reported failure."),
+                inspected=False,
+            )
+        passed = self.verify_result(step.tool, result)
+        if not passed:
+            return VerificationResult(
+                passed=False,
+                reason=f"Independent state inspection failed for '{step.tool}'.",
+                inspected=True,
+            )
+        return VerificationResult(
+            passed=True,
+            reason=f"Independent verification passed for '{step.tool}'.",
+            inspected=True,
+        )
+
 
 # ── Hybrid Orchestrator ──────────────────────────────────────────────────────
 
@@ -633,6 +705,522 @@ class HybridOrchestrator:
         self.bridge_frames.append(frame)
         return frame
 
+    def emit_plan_step(self, goal_id: str, record: TaskRecord) -> Dict[str, Any]:
+        """Emit a schema-validated bridge plan_step frame for a coordinator task event."""
+        step = record.step
+        worker = step.worker or (
+            self.writer.name if step.tool in security.STATE_CHANGING_TOOLS else self.reader.name
+        )
+        frame = self._emit(
+            "plan_step",
+            {
+                "goal_id": goal_id,
+                "step_id": step.step_id,
+                "worker": worker,
+                "tool": step.tool,
+                "args_hash": sha256_hex(step.params or {}),
+                "risk": classify_risk(step.tool),
+                "status": to_bridge_step_status(record.state),
+            },
+        )
+        self.auditor.record(
+            "plan_step",
+            worker,
+            f"{goal_id}#s{step.step_id}:{record.state.value} deps={record.depends_on}",
+            risk=classify_risk(step.tool),
+        )
+        return frame
+
+    def create_coordinator(
+        self,
+        goal_text: str,
+        plan: Optional[TaskPlan] = None,
+        session_id: str = "s1",
+    ) -> tuple[str, str, Optional[TaskPlan], Optional[DependencyCoordinator], str]:
+        """Validate a plan and construct a DependencyCoordinator bound to this orchestrator."""
+        goal_hash = sha256_hex(goal_text)
+        goal_id = f"g-{goal_hash[:8]}"
+        self._emit("goal", {"goal_id": goal_id, "goal_text": goal_text, "goal_hash": goal_hash, "session_id": session_id})
+
+        resolved_plan = plan if plan is not None else self.reader.plan(goal_text)
+        if not resolved_plan.understood or not resolved_plan.steps:
+            self.auditor.record("plan_rejected", self.reader.name, resolved_plan.rejection_reason, risk="LOW")
+            return goal_id, goal_hash, resolved_plan, None, resolved_plan.rejection_reason
+
+        validation_errors = validate_plan(resolved_plan)
+        if validation_errors:
+            reason = "Plan validation failed: " + "; ".join(validation_errors)
+            self.auditor.record("plan_rejected", self.reader.name, reason, risk="MED")
+            return goal_id, goal_hash, resolved_plan, None, reason
+
+        coord = DependencyCoordinator(
+            plan=resolved_plan,
+            goal_id=goal_id,
+            goal_hash=goal_hash,
+            emit_step_fn=self.emit_plan_step,
+        )
+        return goal_id, goal_hash, resolved_plan, coord, ""
+
+    def _propose_ticket_for_step(self, goal_hash: str, step: TaskStep) -> Dict[str, Any]:
+        preview = self.writer.preview(step.tool, step.params)
+        ticket = self.tickets.propose(
+            goal_hash=goal_hash,
+            worker=self.writer.name,
+            tool=step.tool,
+            params=step.params,
+        )
+        self._emit("ticket_proposal", {
+            "ticket_id": ticket.ticket_id,
+            "goal_hash": ticket.goal_hash,
+            "worker": ticket.worker,
+            "tool": ticket.tool,
+            "args_hash": ticket.args_hash,
+            "workspace_root": ticket.workspace_root,
+            "risk": ticket.risk,
+            "nonce": ticket.nonce,
+            "expires_at": ticket.expires_at,
+            "signature": ticket.signature,
+        })
+        self.auditor.record("ticket_proposed", self.writer.name, ticket.ticket_id, risk=ticket.risk)
+        return {"ticket": ticket, "step": step, "diff_preview": preview}
+
+    def _check_already_succeeded(self, tool: str, params: Dict[str, Any]) -> bool:
+        """Best-effort independent state inspection before retrying a mutation."""
+        if tool == "create_file":
+            rel = str(params.get("path", ""))
+            content = str(params.get("content", ""))
+            try:
+                resolved = security.validate_read_file(rel)
+                return resolved.read_text(encoding="utf-8", errors="replace") == content
+            except security.SecurityError:
+                return False
+        if tool == "mkdir_scope":
+            rel = str(params.get("path", ""))
+            if not rel or rel.startswith(("/", "\\")) or ".." in rel.split("/"):
+                return False
+            return (security.WORKSPACE_ROOT.resolve() / rel).is_dir()
+        if tool == "delete_file":
+            rel = str(params.get("path", ""))
+            if not rel or rel.startswith(("/", "\\")) or ".." in rel.split("/"):
+                return False
+            return not (security.WORKSPACE_ROOT.resolve() / rel).exists()
+        if tool == "delete_dir":
+            rel = str(params.get("path", ""))
+            if not rel or rel.startswith(("/", "\\")) or ".." in rel.split("/"):
+                return False
+            return not (security.WORKSPACE_ROOT.resolve() / rel).exists()
+        return False
+
+    def coordinate_goal(
+        self,
+        goal_text: str,
+        session_id: str = "s1",
+        approver: Optional[Callable[[Any], bool]] = None,
+        evaluator: Optional[Callable[[Dict[str, Any]], bool]] = None,
+        max_retries: int = 1,
+        plan: Optional[TaskPlan] = None,
+        memory: Optional[Any] = None,
+        replanner: Optional[Callable[[Dict[str, Any]], Optional[TaskPlan]]] = None,
+        max_replans: int = 1,
+    ) -> Dict[str, Any]:
+        """
+        Execute a validated DAG sequentially in topological order with
+        classified failure recovery and bounded autonomous replanning.
+
+        - Interactive mode (approver=None): runs READY read-only tasks, proposes
+          tickets only for currently READY state-changing tasks, and pauses.
+        - Batch mode (approver provided): approves/denies each READY mutation
+          individually, never retries denials, and never spoofs actor='human' on retries.
+        """
+        goal_id, goal_hash, resolved_plan, coord, err = self.create_coordinator(
+            goal_text=goal_text, plan=plan, session_id=session_id
+        )
+        if coord is None:
+            return {"goal_id": goal_id, "goal_hash": goal_hash, "status": "failed", "reason": err}
+
+        trace: List[str] = ["ALLOCATE"]
+        outputs: List[Dict[str, Any]] = []
+        proposals: List[Dict[str, Any]] = []
+        step_results: List[Dict[str, Any]] = []
+        total_attempts = 0
+        last_exec: Dict[str, Any] = {}
+        last_classification: Optional[Dict[str, Any]] = None
+        last_decision: Optional[Dict[str, Any]] = None
+        first_denied_ticket_id = ""
+        replan_attempts = 0
+
+        # Skip placeholder human_approval step cleanly by auto-completing it once dependencies are ready
+        while True:
+            rec = coord.next_ready()
+            if rec is None:
+                break
+            step = rec.step
+
+            if step.tool == "human_approval":
+                coord.transition(step.step_id, TaskState.RUNNING)
+                coord.transition(step.step_id, TaskState.VERIFYING)
+                coord.transition(
+                    step.step_id,
+                    TaskState.COMPLETED,
+                    result=TaskResult(
+                        task_id=step.step_id,
+                        status=TaskState.COMPLETED.value,
+                        output={"placeholder": True},
+                        verification_status="passed",
+                        attempts=1,
+                    ),
+                )
+                continue
+
+            if step.tool in security.STATE_CHANGING_TOOLS:
+                if "SECURE" not in trace:
+                    trace.append("SECURE")
+                proposal = self._propose_ticket_for_step(goal_hash, step)
+                ticket = proposal["ticket"]
+                rec.ticket_id = ticket.ticket_id
+                coord.transition(step.step_id, TaskState.AWAITING_APPROVAL)
+
+                if approver is None:
+                    proposals.append(proposal)
+                    continue
+
+                if not bool(approver(ticket)):
+                    self.tickets.deny(ticket.ticket_id, actor="policy", reason="not_approved")
+                    self.auditor.record("ticket_denied", "policy", ticket.ticket_id, risk=ticket.risk)
+                    cls = classify_failure(
+                        step.step_id,
+                        "denied",
+                        error="Approval denied.",
+                        tool=step.tool,
+                        error_category="approval_denied",
+                    )
+                    last_classification = cls.to_dict()
+                    coord.transition(
+                        step.step_id,
+                        TaskState.DENIED,
+                        result=TaskResult(
+                            task_id=step.step_id,
+                            status=TaskState.DENIED.value,
+                            verification_status="skipped",
+                            error_category=cls.category.value,
+                            error="Approval denied.",
+                            attempts=0,
+                        ),
+                    )
+                    if not first_denied_ticket_id:
+                        first_denied_ticket_id = ticket.ticket_id
+                    step_results.append({
+                        "step_id": step.step_id,
+                        "tool": step.tool,
+                        "exec": {"status": "denied", "error": "Approval denied.", "rollback_applied": False},
+                    })
+                    continue
+
+                self.tickets.approve(ticket.ticket_id, actor="human", reason="approved")
+                attempts = 0
+                while True:
+                    attempts += 1
+                    total_attempts += 1
+                    trace.append("EXECUTE")
+                    if attempts == 1:
+                        coord.transition(step.step_id, TaskState.RUNNING)
+                        tid = ticket.ticket_id
+                    else:
+                        coord.requeue_for_retry(step.step_id, reason=f"bounded-retry-{attempts}")
+                        coord.transition(step.step_id, TaskState.AWAITING_APPROVAL)
+                        retry_t = self.tickets.propose(goal_hash, self.writer.name, step.tool, step.params)
+                        self.tickets.approve(retry_t.ticket_id, actor="policy", reason=f"bounded-retry-{attempts}")
+                        rec.ticket_id = retry_t.ticket_id
+                        coord.transition(step.step_id, TaskState.RUNNING)
+                        tid = retry_t.ticket_id
+
+                    last_exec = self.exec_ticket(
+                        ticket_id=tid,
+                        goal_hash=goal_hash,
+                        tool=step.tool,
+                        params=step.params,
+                        evaluator=evaluator,
+                    )
+                    trace.extend(["OBSERVE", "EVALUATE"])
+                    if last_exec["status"] == "denied":
+                        cls = classify_failure(
+                            step.step_id,
+                            "denied",
+                            error=str(last_exec.get("error", "")),
+                            tool=step.tool,
+                            error_category="security_denied",
+                        )
+                        last_classification = cls.to_dict()
+                        coord.transition(
+                            step.step_id,
+                            TaskState.DENIED,
+                            result=TaskResult(
+                                task_id=step.step_id,
+                                status=TaskState.DENIED.value,
+                                verification_status="skipped",
+                                error_category=cls.category.value,
+                                error=str(last_exec.get("error", "")),
+                                attempts=attempts,
+                            ),
+                        )
+                        break
+
+                    coord.transition(step.step_id, TaskState.VERIFYING)
+                    if last_exec["status"] == "ok":
+                        op_id = ""
+                        if isinstance(last_exec.get("result"), dict):
+                            op_id = str(last_exec["result"].get("operation_id") or "")
+                        coord.transition(
+                            step.step_id,
+                            TaskState.COMPLETED,
+                            result=TaskResult(
+                                task_id=step.step_id,
+                                status=TaskState.COMPLETED.value,
+                                output=last_exec.get("result", {}).get("data") if isinstance(last_exec.get("result"), dict) else None,
+                                verification_status="passed",
+                                operation_id=op_id,
+                                attempts=attempts,
+                            ),
+                        )
+                        break
+
+                    trace.append("RECOVER")
+                    err_msg = str(
+                        last_exec.get("error")
+                        or (last_exec.get("result", {}).get("error") if isinstance(last_exec.get("result"), dict) else "")
+                    )
+                    rb_applied = bool(last_exec.get("rollback_applied", False))
+                    rb_verified = bool(last_exec.get("rollback_verified", rb_applied))
+                    cls = classify_failure(
+                        step.step_id,
+                        str(last_exec.get("status", "failed")),
+                        error=err_msg,
+                        rollback_applied=rb_applied,
+                        verification_status="failed",
+                        tool=step.tool,
+                    )
+                    already_ok = False
+                    if cls.category in (FailureCategory.TRANSIENT_IO, FailureCategory.VERIFICATION_FAILED) and not rb_applied:
+                        already_ok = self._check_already_succeeded(step.tool, step.params)
+                    decision = evaluate_retry_policy(
+                        cls,
+                        idempotent=step.idempotent,
+                        attempts=attempts,
+                        max_retries=max_retries,
+                        already_succeeded=already_ok,
+                        recovery_verified=rb_verified,
+                        is_mutation=True,
+                    )
+                    last_classification = cls.to_dict()
+                    last_decision = decision.to_dict()
+                    record_recovery_memory(
+                        memory,
+                        key=f"{goal_id}:{step.step_id}:{attempts}",
+                        classification=cls,
+                        decision=decision,
+                        attempts=attempts,
+                        recovery_succeeded=rb_verified,
+                        verification_status="passed" if rb_verified else "failed",
+                    )
+
+                    if decision.retry:
+                        self.auditor.record(
+                            "step_retry_scheduled",
+                            self.writer.name,
+                            f"{goal_id}#s{step.step_id}:attempt={attempts}:{cls.category.value}",
+                            risk=classify_risk(step.tool),
+                        )
+                        continue
+
+                    coord.transition(
+                        step.step_id,
+                        TaskState.FAILED,
+                        result=TaskResult(
+                            task_id=step.step_id,
+                            status=TaskState.FAILED.value,
+                            verification_status="failed",
+                            error_category=cls.category.value,
+                            error=sanitize_error_text(err_msg),
+                            rollback_applied=rb_applied,
+                            attempts=attempts,
+                        ),
+                    )
+                    break
+
+                step_results.append({"step_id": step.step_id, "tool": step.tool, "exec": last_exec})
+            else:
+                # Read-only step
+                coord.transition(step.step_id, TaskState.RUNNING)
+                res = self.reader.execute_read(step.tool, step.params)
+                outputs.append({"step": step.tool, "result": res})
+                coord.transition(step.step_id, TaskState.VERIFYING)
+                ver = self.auditor.verify_step(step, res)
+                if not ver.passed:
+                    self.auditor.record("read_failed", self.reader.name, ver.reason, risk="LOW")
+                    cls = classify_failure(
+                        step.step_id,
+                        "failed",
+                        error=ver.reason,
+                        verification_status="failed",
+                        tool=step.tool,
+                    )
+                    last_classification = cls.to_dict()
+                    coord.transition(
+                        step.step_id,
+                        TaskState.FAILED,
+                        result=TaskResult(
+                            task_id=step.step_id,
+                            status=TaskState.FAILED.value,
+                            verification_status="failed",
+                            error_category=cls.category.value,
+                            error=sanitize_error_text(ver.reason),
+                            attempts=1,
+                        ),
+                    )
+                    step_results.append({"step_id": step.step_id, "tool": step.tool, "exec": {"status": "failed", "error": ver.reason}})
+                    continue
+
+                coord.transition(
+                    step.step_id,
+                    TaskState.COMPLETED,
+                    result=TaskResult(
+                        task_id=step.step_id,
+                        status=TaskState.COMPLETED.value,
+                        output=res.get("data"),
+                        verification_status="passed",
+                        attempts=1,
+                    ),
+                )
+                step_results.append({"step_id": step.step_id, "tool": step.tool, "exec": {"status": "ok", "result": res}})
+
+        summary = coord.summary()
+        status = summary["status"]
+
+        # Compute compensating recovery metadata for completed steps on failure/partial
+        completed_records = [coord.get(sid) for sid in summary["completed_ids"]]
+        compensations = (
+            plan_compensations(completed_records)
+            if status in ("failed", "partial") and completed_records
+            else []
+        )
+
+        # Bounded autonomous replanning on recoverable failure (never on SECURITY_DENIED)
+        if (
+            approver is not None
+            and replanner is not None
+            and replan_attempts < max_replans
+            and status in ("failed", "partial")
+            and last_classification is not None
+            and last_classification.get("category") != FailureCategory.SECURITY_DENIED.value
+        ):
+            replan_attempts += 1
+            trace.append("REPLAN")
+            context = {
+                "goal_text": goal_text,
+                "goal_id": goal_id,
+                "completed_ids": list(summary["completed_ids"]),
+                "failed_ids": list(summary["failed_ids"]),
+                "failure_classification": last_classification,
+                "plan": resolved_plan,
+            }
+            alt_plan = replanner(context)
+            if isinstance(alt_plan, TaskPlan) and not validate_plan(alt_plan):
+                completed_keys = {
+                    (coord.get(sid).step.tool, canonical_json(coord.get(sid).step.params))
+                    for sid in summary["completed_ids"]
+                }
+                remaining_steps = [
+                    s for s in alt_plan.steps
+                    if (s.tool, canonical_json(s.params)) not in completed_keys
+                ]
+                if remaining_steps:
+                    # Remap dependencies referencing skipped already-completed steps
+                    kept_ids = {s.step_id for s in remaining_steps}
+                    patched_steps = [
+                        TaskStep(
+                            step_id=s.step_id,
+                            description=s.description,
+                            tool=s.tool,
+                            params=dict(s.params),
+                            requires_approval=s.requires_approval,
+                            depends_on=[d for d in s.depends_on if d in kept_ids],
+                            preconditions=list(s.preconditions),
+                            success_criteria=list(s.success_criteria),
+                            idempotent=s.idempotent,
+                            worker=s.worker,
+                        )
+                        for s in remaining_steps
+                    ]
+                    trimmed_plan = TaskPlan(
+                        command=alt_plan.command,
+                        steps=patched_steps,
+                        understood=True,
+                        goal_summary=alt_plan.goal_summary,
+                        source=alt_plan.source,
+                    )
+                    if not validate_plan(trimmed_plan):
+                        replan_res = self.coordinate_goal(
+                            goal_text=goal_text,
+                            session_id=session_id,
+                            approver=approver,
+                            evaluator=evaluator,
+                            max_retries=max_retries,
+                            plan=trimmed_plan,
+                            memory=memory,
+                            replanner=replanner,
+                            max_replans=max_replans - replan_attempts,
+                        )
+                        replan_res["replan_attempts"] = replan_attempts + int(replan_res.get("replan_attempts", 0))
+                        replan_res["preserved_completed_ids"] = list(summary["completed_ids"])
+                        return replan_res
+            else:
+                self.auditor.record("replan_rejected", self.reader.name, f"{goal_id}: invalid replacement plan", risk="MED")
+
+        if status == "done":
+            self.auditor.record("goal_done", self.reader.name, goal_id, risk="LOW")
+        substantive_completed = [
+            sid for sid in summary["completed_ids"]
+            if coord.get(sid).step.tool not in ("security_check", "human_approval")
+        ]
+        if status == "failed" and last_exec.get("status") == "rolled_back" and not substantive_completed:
+            status = "rolled_back"
+
+        out: Dict[str, Any] = {
+            "goal_id": goal_id,
+            "goal_hash": goal_hash,
+            "status": status,
+            "outputs": outputs,
+            "proposals": proposals,
+            "steps": step_results,
+            "summary": summary,
+            "coordinator": coord,
+            "trace": trace,
+            "attempts": total_attempts,
+            "result": last_exec,
+            "replan_attempts": replan_attempts,
+        }
+        if last_classification is not None:
+            out["failure_classification"] = last_classification
+        if last_decision is not None:
+            out["recovery_decision"] = last_decision
+        if compensations:
+            out["compensations"] = [
+                {
+                    "task_id": c.task_id,
+                    "tool": c.tool,
+                    "operation_id": c.operation_id,
+                    "safe": c.safe,
+                    "reason": c.reason,
+                    "inverse_tool": c.inverse_tool,
+                }
+                for c in compensations
+            ]
+        if first_denied_ticket_id:
+            out["ticket_id"] = first_denied_ticket_id
+        if status == "failed" and not proposals and step_results:
+            out["reason"] = str(step_results[-1]["exec"].get("error", ""))
+        return out
+
     def propose_goal(self, goal_text: str, session_id: str = "s1") -> Dict[str, Any]:
         goal_hash = sha256_hex(goal_text)
         goal_id = f"g-{goal_hash[:8]}"
@@ -641,6 +1229,12 @@ class HybridOrchestrator:
         if not plan.understood or not plan.steps:
             self.auditor.record("plan_rejected", self.reader.name, plan.rejection_reason, risk="LOW")
             return {"goal_id": goal_id, "goal_hash": goal_hash, "status": "failed", "reason": plan.rejection_reason}
+
+        validation_errors = validate_plan(plan)
+        if validation_errors:
+            reason = "Plan validation failed: " + "; ".join(validation_errors)
+            self.auditor.record("plan_rejected", self.reader.name, reason, risk="MED")
+            return {"goal_id": goal_id, "goal_hash": goal_hash, "status": "failed", "reason": reason}
 
         # Filter to executable steps (skip placeholder human_approval step; represented by ticket)
         exec_steps = [s for s in plan.steps if s.tool != "human_approval"]
@@ -718,16 +1312,33 @@ class HybridOrchestrator:
         ok = self.auditor.verify_result(tool, res) and (True if evaluator is None else bool(evaluator(res)))
         if not ok:
             recovered = False
+            rollback_verified = False
             if tool in ("windows_mkdir", "windows_create_file", "windows_move_file"):
                 op_id = str(res.get("operation_id") or "")
                 if op_id:
-                    rec = windows_adapter.recover_windows_operation(op_id)
+                    rec = windows_adapter.recover_windows_operation(op_id, scope=str(params.get("scope", "desktop")))
                     recovered = bool(rec.get("recovered", False))
+                    rollback_verified = bool(rec.get("verified", recovered))
             elif snap is not None:
-                restore_snapshot(snap)
-                recovered = True
-            self.auditor.record("exec_rolled_back", self.writer.name, ticket_id, risk="MED")
-            return {"status": "rolled_back", "result": res, "rollback_applied": recovered}
+                target_path = str(params.get("src", "") if tool == "move_file" else params.get("path", ""))
+                if validate_snapshot_for_target(snap, target_path):
+                    restore_snapshot(snap)
+                    recovered = True
+                    rollback_verified = verify_restored_snapshot(snap)
+                else:
+                    self.auditor.record("snapshot_invalid", self.writer.name, ticket_id, risk="HIGH")
+            self.auditor.record(
+                "exec_rolled_back",
+                self.writer.name,
+                f"{ticket_id}:applied={recovered}:verified={rollback_verified}",
+                risk="MED",
+            )
+            return {
+                "status": "rolled_back",
+                "result": res,
+                "rollback_applied": recovered,
+                "rollback_verified": rollback_verified,
+            }
 
         self.auditor.record("exec_ok", self.writer.name, ticket_id, risk=classify_risk(tool))
         return {"status": "ok", "result": res, "rollback_applied": False}

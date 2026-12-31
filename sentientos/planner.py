@@ -5,9 +5,12 @@ Converts user text commands into structured task plans.
 No LLM / API required - pure keyword matching and pattern rules.
 """
 import hashlib
+import json
 import re
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
+
+from sentientos import security
 
 
 @dataclass
@@ -18,6 +21,11 @@ class TaskStep:
     params: dict = field(default_factory=dict)
     requires_approval: bool = False
     status: str = "pending"        # pending | running | done | failed | denied | skipped
+    depends_on: list[int] = field(default_factory=list)
+    preconditions: list[str] = field(default_factory=list)
+    success_criteria: list[str] = field(default_factory=list)
+    idempotent: bool = False
+    worker: str = ""
 
 
 @dataclass
@@ -26,6 +34,353 @@ class TaskPlan:
     steps: list
     understood: bool = True
     rejection_reason: str = ""
+    goal_summary: str = ""
+    source: str = "deterministic"  # deterministic | llm | model_adapter
+
+
+class PlanValidationError(ValueError):
+    """Raised when a TaskPlan fails structural or security validation."""
+
+    def __init__(self, errors: list[str]) -> None:
+        self.errors = list(errors)
+        super().__init__("; ".join(self.errors) if self.errors else "Invalid task plan.")
+
+
+VALID_WORKERS: set[str] = {"planner_reader", "fs_worker", "verifier_auditor"}
+
+TOOL_REQUIRED_PARAMS: dict[str, set[str]] = {
+    "read_file": {"path"},
+    "create_file": {"path", "content"},
+    "patch_file": {"path", "old_text", "new_text"},
+    "delete_file": {"path"},
+    "delete_dir": {"path"},
+    "mkdir_scope": {"path"},
+    "move_file": {"src", "dst"},
+    "windows_mkdir": {"path", "scope"},
+    "windows_create_file": {"path", "content", "scope"},
+    "windows_move_file": {"src", "dst", "scope"},
+    "windows_delete_dir": {"path", "scope"},
+    "windows_delete_file": {"path", "scope"},
+    "windows_delete_tree": {"path", "scope"},
+    "search_text": {"query"},
+}
+
+TOOL_PARAM_TYPES: dict[str, dict[str, type]] = {
+    "read_file": {"path": str},
+    "create_file": {"path": str, "content": str},
+    "patch_file": {"path": str, "old_text": str, "new_text": str},
+    "delete_file": {"path": str},
+    "delete_dir": {"path": str},
+    "mkdir_scope": {"path": str},
+    "move_file": {"src": str, "dst": str, "overwrite": bool},
+    "windows_mkdir": {"path": str, "scope": str},
+    "windows_create_file": {"path": str, "content": str, "content_hash": str, "scope": str, "overwrite": bool},
+    "windows_move_file": {"src": str, "dst": str, "scope": str, "overwrite": bool},
+    "windows_delete_dir": {"path": str, "scope": str},
+    "windows_delete_file": {"path": str, "scope": str},
+    "windows_delete_tree": {"path": str, "scope": str, "manifest_hash": str},
+    "search_text": {"query": str, "max_results": int},
+    "fetch_logs": {"limit": int},
+    "clear_log": {"action": str, "keep": int},
+    "security_check": {"path": str, "mode": str, "content": str},
+    "human_approval": {"path": str, "content": str, "action": str},
+}
+
+_WINDOWS_TOOLS: set[str] = {
+    "windows_mkdir",
+    "windows_create_file",
+    "windows_move_file",
+    "windows_delete_dir",
+    "windows_delete_file",
+    "windows_delete_tree",
+}
+
+
+def _default_worker_for_tool(tool: str) -> str:
+    return "fs_worker" if tool in security.STATE_CHANGING_TOOLS else "planner_reader"
+
+
+def _is_valid_param_type(value: Any, expected: type) -> bool:
+    if expected is int:
+        return isinstance(value, int) and not isinstance(value, bool)
+    return isinstance(value, expected)
+
+
+def _detect_cycle(step_deps: dict[int, list[int]]) -> bool:
+    """Return True if the directed dependency graph contains a cycle."""
+    # 0 = unvisited, 1 = visiting, 2 = visited
+    state: dict[int, int] = {sid: 0 for sid in step_deps}
+
+    def dfs(node: int) -> bool:
+        state[node] = 1
+        for dep in step_deps.get(node, []):
+            if dep not in state:
+                continue
+            if state[dep] == 1:
+                return True
+            if state[dep] == 0 and dfs(dep):
+                return True
+        state[node] = 2
+        return False
+
+    return any(state[sid] == 0 and dfs(sid) for sid in step_deps)
+
+
+def validate_plan(plan: TaskPlan, require_safety_metadata: bool = False) -> list[str]:
+    """
+    Strictly validate a TaskPlan structure, DAG, tool schemas, worker roles,
+    approval requirements, and authorized scopes.
+
+    Returns an empty list if valid, otherwise a list of validation error strings.
+    Never modifies the plan or drops unsafe steps.
+    """
+    errors: list[str] = []
+    if not isinstance(plan, TaskPlan):
+        return ["Plan must be a TaskPlan instance."]
+    if not plan.understood:
+        return [plan.rejection_reason or "Plan was not understood."]
+    if not isinstance(plan.steps, list) or not plan.steps:
+        return ["Plan must contain at least one step."]
+
+    from sentientos import windows_adapter
+
+    authorized_win_roots = {
+        k for k, allowed in windows_adapter.AUTHORIZED_WINDOWS_ROOTS.items() if allowed
+    }
+
+    seen_ids: set[int] = set()
+    step_deps: dict[int, list[int]] = {}
+
+    for idx, step in enumerate(plan.steps, start=1):
+        prefix = f"Step[{idx}]"
+        if not isinstance(step, TaskStep):
+            errors.append(f"{prefix}: must be a TaskStep instance.")
+            continue
+
+        sid = step.step_id
+        if not isinstance(sid, int) or isinstance(sid, bool) or sid <= 0:
+            errors.append(f"{prefix}: step_id must be a positive integer.")
+            continue
+        prefix = f"Step {sid}"
+        if sid in seen_ids:
+            errors.append(f"{prefix}: duplicate step_id {sid}.")
+            continue
+        seen_ids.add(sid)
+
+        if not isinstance(step.description, str) or not step.description.strip():
+            errors.append(f"{prefix}: description must be a non-empty string.")
+
+        tool = step.tool
+        if not isinstance(tool, str) or tool not in security.ALLOWED_TOOLS:
+            errors.append(f"{prefix}: tool '{tool}' is not in the security allowlist.")
+            continue
+
+        params = step.params
+        if not isinstance(params, dict):
+            errors.append(f"{prefix}: params must be a dict.")
+        else:
+            allowed_keys = security.TOOL_PARAM_SCHEMAS.get(tool, set())
+            unexpected = sorted(set(params.keys()) - allowed_keys)
+            if unexpected:
+                errors.append(f"{prefix}: unexpected parameters {unexpected} for tool '{tool}'.")
+
+            required = TOOL_REQUIRED_PARAMS.get(tool, set())
+            missing = sorted(required - set(params.keys()))
+            if missing:
+                errors.append(f"{prefix}: missing required parameters {missing} for tool '{tool}'.")
+
+            type_spec = TOOL_PARAM_TYPES.get(tool, {})
+            for key, val in params.items():
+                expected_t = type_spec.get(key)
+                if expected_t is not None and not _is_valid_param_type(val, expected_t):
+                    errors.append(
+                        f"{prefix}: parameter '{key}' for tool '{tool}' must be {expected_t.__name__}, got {type(val).__name__}."
+                    )
+
+            if tool in _WINDOWS_TOOLS and "scope" in params and isinstance(params["scope"], str):
+                scope = params["scope"].strip().lower()
+                if scope not in authorized_win_roots:
+                    errors.append(
+                        f"{prefix}: unauthorized Windows scope '{params['scope']}' for tool '{tool}'."
+                    )
+
+        if not isinstance(step.requires_approval, bool):
+            errors.append(f"{prefix}: requires_approval must be a boolean.")
+        elif tool in security.STATE_CHANGING_TOOLS and not step.requires_approval:
+            errors.append(f"{prefix}: state-changing tool '{tool}' must have requires_approval=True.")
+
+        if not isinstance(step.idempotent, bool):
+            errors.append(f"{prefix}: idempotent must be a boolean.")
+
+        if not isinstance(step.preconditions, list) or not all(isinstance(p, str) for p in step.preconditions):
+            errors.append(f"{prefix}: preconditions must be a list of strings.")
+
+        if not isinstance(step.success_criteria, list) or not all(isinstance(c, str) for c in step.success_criteria):
+            errors.append(f"{prefix}: success_criteria must be a list of strings.")
+
+        worker = step.worker
+        if not isinstance(worker, str):
+            errors.append(f"{prefix}: worker must be a string.")
+        elif not worker:
+            if require_safety_metadata:
+                errors.append(f"{prefix}: missing required worker assignment.")
+        elif worker not in VALID_WORKERS:
+            errors.append(f"{prefix}: invalid worker '{worker}'.")
+        elif worker == "planner_reader" and tool in security.STATE_CHANGING_TOOLS:
+            errors.append(f"{prefix}: worker 'planner_reader' cannot execute state-changing tool '{tool}'.")
+        elif worker == "fs_worker" and tool not in security.STATE_CHANGING_TOOLS:
+            errors.append(f"{prefix}: worker 'fs_worker' cannot execute non-mutation tool '{tool}'.")
+        elif worker == "verifier_auditor":
+            errors.append(f"{prefix}: worker 'verifier_auditor' cannot be assigned tool execution step '{tool}'.")
+
+        deps = step.depends_on
+        if not isinstance(deps, list) or not all(isinstance(d, int) and not isinstance(d, bool) for d in deps):
+            errors.append(f"{prefix}: depends_on must be a list of integer step IDs.")
+            step_deps[sid] = []
+        else:
+            step_deps[sid] = list(deps)
+
+    for sid, deps in step_deps.items():
+        for dep in deps:
+            if dep == sid:
+                errors.append(f"Step {sid}: self-dependency is not allowed.")
+            elif dep not in seen_ids:
+                errors.append(f"Step {sid}: depends_on references missing step_id {dep}.")
+
+    if not errors and _detect_cycle(step_deps):
+        errors.append("Plan dependency graph contains a circular dependency.")
+
+    return errors
+
+
+def _enrich_deterministic_plan(plan: TaskPlan) -> TaskPlan:
+    """Populate P3.1 metadata fields on rule-based TaskPlan without altering legacy semantics."""
+    if not plan.understood or not plan.steps:
+        return plan
+    if not plan.goal_summary:
+        plan.goal_summary = plan.command
+    plan.source = "deterministic"
+
+    read_idempotent = security.READ_ONLY_TOOLS - {"human_approval"}
+    last_check_by_path: dict[str, int] = {}
+    for step in plan.steps:
+        path = step.params.get("path") if isinstance(step.params, dict) else None
+        if step.tool == "security_check" and isinstance(path, str) and path:
+            last_check_by_path[path] = step.step_id
+        elif isinstance(path, str) and path in last_check_by_path:
+            check_id = last_check_by_path[path]
+            if check_id != step.step_id and check_id not in step.depends_on:
+                step.depends_on.append(check_id)
+        if not step.worker:
+            step.worker = _default_worker_for_tool(step.tool)
+        if not step.idempotent and step.tool in read_idempotent:
+            step.idempotent = True
+        if not step.preconditions:
+            if step.tool in security.STATE_CHANGING_TOOLS:
+                step.preconditions = ["valid authorized scope", "human approval ticket"]
+            else:
+                step.preconditions = ["valid authorized scope"]
+        if not step.success_criteria:
+            step.success_criteria = [f"{step.tool} completes with verified result"]
+    return plan
+
+
+def build_planning_prompt(goal_text: str) -> str:
+    """Build a constrained prompt asking the planner LLM for a strict JSON TaskPlan."""
+    allowed_tools = sorted(security.ALLOWED_TOOLS)
+    return (
+        "You are a read-only planning assistant for SentientOS. "
+        "Output ONLY a single JSON object (no prose) describing a safe task plan.\n"
+        "Required top-level keys: goal_summary (string), tasks (non-empty array).\n"
+        "Each task object MUST have ALL of these keys:\n"
+        "  step_id (positive int, unique), description (string), tool (string), params (object),\n"
+        "  depends_on (array of int), preconditions (array of string), success_criteria (array of string),\n"
+        "  idempotent (bool), worker ('planner_reader' or 'fs_worker'), requires_approval (bool).\n"
+        "Security rules:\n"
+        f"- Allowed tools ONLY: {allowed_tools}\n"
+        "- State-changing tools MUST use worker='fs_worker' and requires_approval=true.\n"
+        "- Read-only tools MUST use worker='planner_reader'.\n"
+        "- Windows tools must use scope 'desktop' or 'downloads'. Never redirect Desktop to workspace.\n"
+        "- Do not include shell commands, eval, or code execution.\n"
+        f"Goal: {goal_text}"
+    )
+
+
+def parse_llm_plan_response(raw_text: str, goal_text: str) -> TaskPlan:
+    """
+    Parse untrusted LLM JSON output into a TaskPlan and run strict validation.
+    Raises PlanValidationError on any schema, type, or safety violation.
+    """
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise PlanValidationError(["LLM returned an empty planning response."])
+
+    cleaned = raw_text.strip()
+    fence = re.match(r"^```(?:json)?\s*\n(.*?)\n```$", cleaned, re.S | re.I)
+    if fence:
+        cleaned = fence.group(1).strip()
+
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise PlanValidationError([f"Malformed JSON in LLM plan: {exc.msg}"]) from exc
+
+    if not isinstance(data, dict):
+        raise PlanValidationError(["LLM plan JSON must be an object."])
+
+    goal_summary = data.get("goal_summary", "")
+    if not isinstance(goal_summary, str):
+        raise PlanValidationError(["LLM plan field 'goal_summary' must be a string."])
+
+    raw_tasks = data.get("tasks")
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        raise PlanValidationError(["LLM plan field 'tasks' must be a non-empty list."])
+
+    required_keys = {
+        "step_id",
+        "description",
+        "tool",
+        "params",
+        "depends_on",
+        "preconditions",
+        "success_criteria",
+        "idempotent",
+        "worker",
+        "requires_approval",
+    }
+
+    steps: list[TaskStep] = []
+    for idx, item in enumerate(raw_tasks, start=1):
+        if not isinstance(item, dict):
+            raise PlanValidationError([f"Task[{idx}] must be a JSON object."])
+        missing = sorted(required_keys - set(item.keys()))
+        if missing:
+            raise PlanValidationError([f"Task[{idx}] missing required keys: {missing}."])
+        steps.append(
+            TaskStep(
+                step_id=item["step_id"],
+                description=item["description"],
+                tool=item["tool"],
+                params=item["params"],
+                requires_approval=item["requires_approval"],
+                depends_on=item["depends_on"],
+                preconditions=item["preconditions"],
+                success_criteria=item["success_criteria"],
+                idempotent=item["idempotent"],
+                worker=item["worker"],
+            )
+        )
+
+    plan = TaskPlan(
+        command=goal_text.strip() or goal_summary.strip(),
+        steps=steps,
+        understood=True,
+        goal_summary=goal_summary.strip(),
+        source="llm",
+    )
+    errors = validate_plan(plan, require_safety_metadata=True)
+    if errors:
+        raise PlanValidationError(errors)
+    return plan
 
 
 # ── Intent patterns ──────────────────────────────────────────────────────────
@@ -579,6 +934,7 @@ def _make_plan_windows_desktop_folder_and_file(text: str) -> TaskPlan:
                     "overwrite": False,
                 },
                 requires_approval=True,
+                depends_on=[1],
             ),
         ],
     )
@@ -739,10 +1095,11 @@ def _make_plan_project_scaffold(text: str) -> TaskPlan:
 
     steps = []
     step_id = 1
+    root_step_id = step_id
     steps.append(TaskStep(step_id, f"Create root folder: {base}", "mkdir_scope", {"path": base}, requires_approval=True))
     step_id += 1
     for sub in subfolders:
-        steps.append(TaskStep(step_id, f"Create subfolder: {base}/{sub}", "mkdir_scope", {"path": f"{base}/{sub}"}, requires_approval=True))
+        steps.append(TaskStep(step_id, f"Create subfolder: {base}/{sub}", "mkdir_scope", {"path": f"{base}/{sub}"}, requires_approval=True, depends_on=[root_step_id]))
         step_id += 1
 
     if re.search(r'\breadme\b', text, re.I):
@@ -751,9 +1108,10 @@ def _make_plan_project_scaffold(text: str) -> TaskPlan:
             lines.append(f"- `{sub}/`: {sub.capitalize()} materials and working files.")
         readme_content = "\n".join(lines) + "\n"
         readme_path = f"{base}/README.md"
-        steps.append(TaskStep(step_id, f"Validate README path: {readme_path}", "security_check", {"path": readme_path, "content": readme_content, "mode": "write"}))
+        check_step_id = step_id
+        steps.append(TaskStep(step_id, f"Validate README path: {readme_path}", "security_check", {"path": readme_path, "content": readme_content, "mode": "write"}, depends_on=[root_step_id]))
         step_id += 1
-        steps.append(TaskStep(step_id, f"Create README: {readme_path}", "create_file", {"path": readme_path, "content": readme_content}, requires_approval=True))
+        steps.append(TaskStep(step_id, f"Create README: {readme_path}", "create_file", {"path": readme_path, "content": readme_content}, requires_approval=True, depends_on=[root_step_id, check_step_id]))
 
     return TaskPlan(command="project_scaffold", steps=steps)
 
@@ -771,13 +1129,14 @@ def parse_command(text: str) -> TaskPlan:
 
     for pattern, handler in _PATTERNS:
         if pattern.search(text):
+            plan: Optional[TaskPlan] = None
             if handler == "windows_desktop_folder_and_file":
-                return _make_plan_windows_desktop_folder_and_file(text)
+                plan = _make_plan_windows_desktop_folder_and_file(text)
             elif handler == "list_files":
-                return _make_plan_list_files()
+                plan = _make_plan_list_files()
             elif handler == "read_file":
                 fname = _extract_read_filename(text)
-                return _make_plan_read_file(fname)
+                plan = _make_plan_read_file(fname)
             elif handler == "create_file":
                 ext_dest = _detect_external_destination(text)
                 if ext_dest == "desktop":
@@ -788,7 +1147,7 @@ def parse_command(text: str) -> TaskPlan:
                     )
                     fname = m_df.group(1).strip() if m_df else "new_file.txt"
                     content = _extract_content(text)
-                    return TaskPlan(
+                    plan = TaskPlan(
                         command="windows_create_file",
                         steps=[
                             TaskStep(
@@ -806,8 +1165,8 @@ def parse_command(text: str) -> TaskPlan:
                             ),
                         ],
                     )
-                if ext_dest is not None:
-                    return TaskPlan(
+                elif ext_dest is not None:
+                    plan = TaskPlan(
                         command="create_file",
                         steps=[],
                         understood=False,
@@ -815,29 +1174,32 @@ def parse_command(text: str) -> TaskPlan:
                             f"Unsupported destination '{ext_dest}': external destination is not authorized."
                         ),
                     )
-                fname = _extract_create_filename(text)
-                content = _extract_content(text)
-                return _make_plan_create_file(fname, content)
+                else:
+                    fname = _extract_create_filename(text)
+                    content = _extract_content(text)
+                    plan = _make_plan_create_file(fname, content)
             elif handler == "mkdir_scope":
-                return _make_plan_mkdir_scope(text)
+                plan = _make_plan_mkdir_scope(text)
             elif handler == "delete_dir":
-                return _make_plan_delete_dir(text)
+                plan = _make_plan_delete_dir(text)
             elif handler == "move_file":
-                return _make_plan_move_file(text)
+                plan = _make_plan_move_file(text)
             elif handler == "patch_file":
-                return _make_plan_patch_file(text)
+                plan = _make_plan_patch_file(text)
             elif handler == "search_text":
-                return _make_plan_search_text(text)
+                plan = _make_plan_search_text(text)
             elif handler == "project_scaffold":
-                return _make_plan_project_scaffold(text)
+                plan = _make_plan_project_scaffold(text)
             elif handler == "system_status":
-                return _make_plan_system_status()
+                plan = _make_plan_system_status()
             elif handler == "show_help":
-                return _make_plan_show_help()
+                plan = _make_plan_show_help()
             elif handler == "show_policy":
-                return _make_plan_show_policy()
+                plan = _make_plan_show_policy()
             elif handler == "clear_log":
-                return _make_plan_clear_log()
+                plan = _make_plan_clear_log()
+            if plan is not None:
+                return _enrich_deterministic_plan(plan)
 
     return _make_plan_unknown(text)
 

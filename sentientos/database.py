@@ -56,6 +56,33 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             steps       TEXT,
             result      TEXT
         );
+        CREATE TABLE IF NOT EXISTS workflows (
+            workflow_id       TEXT    PRIMARY KEY,
+            goal_original     TEXT    NOT NULL,
+            goal_normalized   TEXT    NOT NULL,
+            steps_json        TEXT    NOT NULL,
+            tools_json        TEXT    NOT NULL,
+            scopes_json       TEXT    NOT NULL,
+            verification_json TEXT    NOT NULL,
+            created_at        TEXT    NOT NULL,
+            last_used_at      TEXT,
+            version           INTEGER NOT NULL DEFAULT 1,
+            status            TEXT    NOT NULL DEFAULT 'active',
+            user_approved     INTEGER NOT NULL DEFAULT 0,
+            content_hash      TEXT    NOT NULL,
+            superseded_by     TEXT,
+            tombstone_reason  TEXT
+        );
+        CREATE TABLE IF NOT EXISTS workflow_versions (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            workflow_id       TEXT    NOT NULL,
+            version           INTEGER NOT NULL,
+            goal_normalized   TEXT    NOT NULL,
+            steps_json        TEXT    NOT NULL,
+            verification_json TEXT    NOT NULL,
+            content_hash      TEXT    NOT NULL,
+            created_at        TEXT    NOT NULL
+        );
     """)
     conn.commit()
 
