@@ -146,6 +146,75 @@ def tool_delete_dir(relative_path: str) -> dict:
         return _err(f"OS error: {exc}")
 
 
+def tool_delete_dir_recursive(relative_path: str, expected_manifest_hash: str = "") -> dict:
+    """
+    Safely delete a non-empty workspace directory bottom-up without following symlinks.
+    Requires an exact manifest_hash match so extra files cannot be deleted silently.
+    """
+    try:
+        manifest = security.validate_delete_dir_recursive(relative_path, require_exists=True)
+        if not expected_manifest_hash or expected_manifest_hash.lower() != manifest["manifest_hash"].lower():
+            return _err("Security violation: manifest_hash mismatch (directory contents changed or missing hash).")
+        ws_root = security.WORKSPACE_ROOT.resolve()
+        deleted_files: list[str] = []
+        deleted_dirs: list[str] = []
+        errors: list[str] = []
+
+        for rel_file in manifest["files"]:
+            target = (ws_root / rel_file)
+            if target.is_symlink():
+                errors.append(f"Refused symlink file: '{rel_file}'")
+                continue
+            try:
+                target.unlink()
+                deleted_files.append(rel_file)
+            except OSError as exc:
+                errors.append(f"Failed deleting file '{rel_file}': {exc}")
+
+        for rel_dir in sorted(manifest["dirs"], key=lambda p: p.count("/"), reverse=True):
+            target = (ws_root / rel_dir)
+            if target.is_symlink():
+                errors.append(f"Refused symlink dir: '{rel_dir}'")
+                continue
+            try:
+                target.rmdir()
+                deleted_dirs.append(rel_dir)
+            except OSError as exc:
+                errors.append(f"Failed deleting dir '{rel_dir}': {exc}")
+
+        root_dir = manifest["resolved"]
+        if not errors:
+            try:
+                root_dir.rmdir()
+                deleted_dirs.append(manifest["target"])
+            except OSError as exc:
+                errors.append(f"Failed deleting root dir '{manifest['target']}': {exc}")
+
+        if errors or root_dir.exists():
+            return {
+                "success": False,
+                "data": {
+                    "path": manifest["target"],
+                    "deleted": False,
+                    "deleted_files": deleted_files,
+                    "deleted_dirs": deleted_dirs,
+                    "manifest_hash": manifest["manifest_hash"],
+                },
+                "error": "; ".join(errors) if errors else f"Verification failed: directory still exists: '{relative_path}'",
+            }
+        return _ok({
+            "path": manifest["target"],
+            "deleted": True,
+            "deleted_files": deleted_files,
+            "deleted_dirs": deleted_dirs,
+            "manifest_hash": manifest["manifest_hash"],
+        })
+    except SecurityError as exc:
+        return _err(f"Security violation: {exc}")
+    except OSError as exc:
+        return _err(f"OS error: {exc}")
+
+
 def tool_mkdir_scope(relative_path: str) -> dict:
     """Create a scoped subdirectory strictly inside WORKSPACE_ROOT."""
     try:

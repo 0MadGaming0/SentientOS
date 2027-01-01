@@ -174,3 +174,74 @@ def test_e2e_voice_text_parity_stale_ticket_and_cancellation(
     caps = VoiceCapabilities("text", "text", False, False, False, False, True)
     va = VoiceAdapter(stt_fn=lambda: "", capabilities=caps, output_fn=lambda _m: None)
     assert va.push_to_talk(confirm_fn=lambda _t: True).cancelled is True
+
+
+def test_live_compound_goal_phase3test_all_four_steps_and_no_partial_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from sentientos.cli import run_hud_loop
+    from sentientos.planner import parse_command
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    db = tmp_path / "wf.db"
+    monkeypatch.setattr(security, "WORKSPACE_ROOT", ws)
+
+    goal = (
+        "Create a project folder named Phase3Test. "
+        "Inside it, create a README.md file with the content 'SentientOS Phase 3 end-to-end test'. "
+        "Then create a folder named docs inside Phase3Test and create a file named TODO.txt "
+        "inside docs with the content '1. Test planning\\n2. Test execution\\n3. Test verification'."
+    )
+
+    plan = parse_command(goal)
+    assert plan.understood is True
+    assert validate_plan(plan) == []
+    assert len(plan.steps) == 4
+    assert [(s.step_id, s.tool, s.params, s.depends_on) for s in plan.steps] == [
+        (1, "mkdir_scope", {"path": "Phase3Test"}, []),
+        (2, "create_file", {"path": "Phase3Test/README.md", "content": "SentientOS Phase 3 end-to-end test"}, [1]),
+        (3, "mkdir_scope", {"path": "Phase3Test/docs"}, [1]),
+        (4, "create_file", {"path": "Phase3Test/docs/TODO.txt", "content": "1. Test planning\n2. Test execution\n3. Test verification"}, [3]),
+    ]
+
+    # Full HUD interactive approval of all 4 operations
+    wm = WorkflowMemory(db_path=db)
+    daemon = JarvisDaemon(router=LLMRouter.from_env(env={}), workflows=wm)
+    inputs = iter([goal, "y", "y", "y", "y", "quit"])
+    outputs = []
+    rc = run_hud_loop(
+        daemon,
+        voice=VoiceAdapter(enable_tts=False, capabilities=VoiceCapabilities("text", "text", False, False, False, False, True)),
+        input_fn=lambda _p: next(inputs),
+        output_fn=outputs.append,
+    )
+    assert rc == 0
+    assert (ws / "Phase3Test").is_dir()
+    assert (ws / "Phase3Test" / "README.md").read_text(encoding="utf-8") == "SentientOS Phase 3 end-to-end test"
+    assert (ws / "Phase3Test" / "docs").is_dir()
+    assert (ws / "Phase3Test" / "docs" / "TODO.txt").read_text(encoding="utf-8") == (
+        "1. Test planning\n2. Test execution\n3. Test verification"
+    )
+
+    # Missing one operation (deny step 4) prevents overall success and blocks WorkflowMemory save
+    ws2 = tmp_path / "ws2"
+    ws2.mkdir()
+    monkeypatch.setattr(security, "WORKSPACE_ROOT", ws2)
+    daemon2 = JarvisDaemon(router=LLMRouter.from_env(env={}), workflows=wm)
+    approvals = iter([True, True, True, False])
+    partial = daemon2.orchestrator.coordinate_goal(
+        goal_text=goal,
+        session_id="live-partial",
+        approver=lambda _t: next(approvals),
+        plan=parse_command(goal),
+        memory=daemon2.memory,
+    )
+    assert partial["status"] == "partial"
+    assert (ws2 / "Phase3Test").is_dir()
+    assert (ws2 / "Phase3Test" / "README.md").is_file()
+    assert (ws2 / "Phase3Test" / "docs").is_dir()
+    assert not (ws2 / "Phase3Test" / "docs" / "TODO.txt").exists()
+    with pytest.raises(MemoryGovernanceError):
+        wm.save_workflow(goal, parse_command(goal), partial["summary"], verification_passed=True, user_approved=True)
+    assert wm.list_workflows() == []

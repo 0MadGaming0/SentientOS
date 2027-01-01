@@ -52,6 +52,7 @@ from sentientos.planner import (
 from sentientos.tools import (
     tool_create_file,
     tool_delete_dir,
+    tool_delete_dir_recursive,
     tool_delete_file,
     tool_list_workspace,
     tool_mkdir_scope,
@@ -404,6 +405,7 @@ class WorkspaceFSWorker:
         "patch_file",
         "delete_file",
         "delete_dir",
+        "delete_dir_recursive",
         "mkdir_scope",
         "move_file",
         "clear_log",
@@ -436,6 +438,21 @@ class WorkspaceFSWorker:
             except security.SecurityError as exc:
                 return f"DRY-RUN BLOCKED: {exc}"
             return f"DRY-RUN delete_dir (empty only): remove '{dest}'"
+        if tool == "delete_dir_recursive":
+            rel = str(params.get("path", ""))
+            try:
+                manifest = security.validate_delete_dir_recursive(rel, require_exists=True)
+            except security.SecurityError as exc:
+                return f"DRY-RUN BLOCKED: {exc}"
+            lines = [
+                f"DRY-RUN delete_dir_recursive: remove '{manifest['resolved']}' "
+                f"(entries={manifest['total_entries']}, manifest_hash={manifest['manifest_hash'][:12]}...)"
+            ]
+            for d in manifest["dirs"][:20]:
+                lines.append(f"  [dir]  {d}/")
+            for f in manifest["files"][:20]:
+                lines.append(f"  [file] {f}")
+            return "\n".join(lines)
         if tool == "mkdir_scope":
             ws = security.WORKSPACE_ROOT.resolve()
             rel = str(params.get("path", ""))
@@ -521,6 +538,13 @@ class WorkspaceFSWorker:
             return res
         if tool == "delete_dir":
             res = tool_delete_dir(params.get("path", ""))
+            res["snapshot"] = None
+            return res
+        if tool == "delete_dir_recursive":
+            res = tool_delete_dir_recursive(
+                params.get("path", ""),
+                expected_manifest_hash=str(params.get("manifest_hash", "")),
+            )
             res["snapshot"] = None
             return res
         if tool == "mkdir_scope":
@@ -642,6 +666,17 @@ class VerifierAuditorWorker:
             rel = data.get("path")
             return bool(rel and not (ws / rel).exists())
         if tool == "delete_dir":
+            if not isinstance(data, dict) or not data.get("deleted"):
+                return False
+            rel = data.get("path")
+            if not rel:
+                return False
+            try:
+                target = security.validate_delete_dir(rel, require_exists=False, require_empty=False)
+            except security.SecurityError:
+                return False
+            return not target.exists()
+        if tool == "delete_dir_recursive":
             if not isinstance(data, dict) or not data.get("deleted"):
                 return False
             rel = data.get("path")

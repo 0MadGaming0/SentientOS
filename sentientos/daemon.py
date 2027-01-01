@@ -28,7 +28,12 @@ from sentientos.coordinator import DependencyCoordinator, TaskResult, TaskState
 from sentientos.lifecycle import run_closed_loop
 from sentientos.llm_router import LLMRouter
 from sentientos.memory import GovernedMemory, WorkflowMemory
-from sentientos.planner import _detect_external_destination, _extract_windows_delete_targets, extract_delete_dir_targets
+from sentientos.planner import (
+    _detect_external_destination,
+    _extract_windows_delete_targets,
+    extract_delete_dir_targets,
+    validate_delete_dir_target_list,
+)
 from sentientos.recovery import (
     classify_failure,
     evaluate_retry_policy,
@@ -133,7 +138,14 @@ def parse_privileged_commands(goal_text: str) -> List[Dict[str, Any]]:
                 "risk": "HIGH",
                 "error": f"Unsupported destination '{ext_dest}': deletion is restricted to the workspace and authorized Windows roots (desktop, downloads).",
             }]
-        targets = extract_delete_dir_targets(text)
+        explicit_recursive = bool(re.search(r'\b(?:recursively|recursive|non-empty|with\s+its\s+contents|tree)\b', text, re.I))
+        explicit_plural = bool(re.search(r'\b(?:folders|directories|dirs)\b', text, re.I))
+        explicit_empty = bool(re.search(r'\bempty\b', text, re.I))
+        clean_dir_text = re.sub(r'\b(?:recursively|recursive|with\s+its\s+contents)\b', '', text, flags=re.I).strip()
+        try:
+            targets = extract_delete_dir_targets(clean_dir_text, preserve_duplicates=True)
+        except ValueError as exc:
+            return [{"tool": "delete_dir_recursive", "params": {"path": ""}, "risk": "HIGH", "error": str(exc)}]
         if not targets:
             return [{
                 "tool": "delete_dir",
@@ -141,6 +153,30 @@ def parse_privileged_commands(goal_text: str) -> List[Dict[str, Any]]:
                 "risk": "HIGH",
                 "error": "Please specify one or more directory names to delete.",
             }]
+        list_err = validate_delete_dir_target_list(targets)
+        if list_err:
+            return [{
+                "tool": "delete_dir_recursive" if (explicit_recursive or explicit_plural) else "delete_dir",
+                "params": {"path": targets[0]},
+                "risk": "HIGH",
+                "error": list_err,
+            }]
+        if len(targets) == 1 and not explicit_empty:
+            explicit_workspace = bool(re.search(r'\b(?:from|in|inside)\s+(?:the\s+|my\s+)?workspace\b', text, re.I))
+            is_nonempty = False
+            if explicit_workspace and not explicit_recursive:
+                try:
+                    cand = security.validate_delete_dir(targets[0], require_exists=True, require_empty=False)
+                    is_nonempty = any(cand.iterdir())
+                except security.SecurityError:
+                    is_nonempty = False
+            if explicit_recursive or is_nonempty:
+                return [{"tool": "delete_dir_recursive", "params": {"path": targets[0]}, "risk": "HIGH"}]
+        if len(targets) > 1 and not explicit_empty and (explicit_recursive or explicit_plural):
+            return [
+                {"tool": "delete_dir_recursive", "params": {"path": target}, "risk": "HIGH"}
+                for target in targets
+            ]
         return [
             {"tool": "delete_dir", "params": {"path": target}, "risk": "HIGH"}
             for target in targets
@@ -577,6 +613,14 @@ class JarvisDaemon:
                 )
             except security.SecurityError as exc:
                 return str(exc)
+        elif tool == "delete_dir_recursive":
+            try:
+                security.validate_delete_dir_recursive(
+                    str(params.get("path", "")),
+                    require_exists=True,
+                )
+            except security.SecurityError as exc:
+                return str(exc)
         elif tool == "windows_delete_dir":
             try:
                 windows_adapter.validate_windows_delete_dir(
@@ -643,7 +687,27 @@ class JarvisDaemon:
                 continue
 
             manifest_preview = None
-            if tool == "windows_delete_tree":
+            if tool == "delete_dir_recursive":
+                try:
+                    manifest = security.validate_delete_dir_recursive(
+                        str(params.get("path", "")),
+                        require_exists=True,
+                    )
+                except security.SecurityError as exc:
+                    self.orchestrator.auditor.record("exec_denied", worker, f"{tool}({params}): {exc}", risk="HIGH")
+                    rejected_items.append({"tool": tool, "params": params, "status": "denied", "error": str(exc)})
+                    continue
+                params["manifest_hash"] = manifest["manifest_hash"]
+                preview_lines = [
+                    f"DRY-RUN delete_dir_recursive: remove '{manifest['resolved']}' "
+                    f"(entries={manifest['total_entries']}, manifest_hash={manifest['manifest_hash'][:12]}...)"
+                ]
+                for d in manifest["dirs"][:20]:
+                    preview_lines.append(f"  [dir]  {d}/")
+                for f in manifest["files"][:20]:
+                    preview_lines.append(f"  [file] {f}")
+                manifest_preview = "\n".join(preview_lines)
+            elif tool == "windows_delete_tree":
                 try:
                     manifest = windows_adapter.scan_windows_tree(
                         str(params.get("path", "")),
@@ -673,6 +737,7 @@ class JarvisDaemon:
                 "goal_id": goal_id,
                 "goal_hash": goal_hash,
                 "goal_text": goal_text,
+                "epoch": self._interaction.epoch,
                 "tool": tool,
                 "params": params,
                 "worker": worker,
@@ -952,6 +1017,28 @@ class JarvisDaemon:
             self.orchestrator.auditor.record("exec_ok", worker, ticket_id, risk="HIGH")
             return {"status": "ok", "result": res, "rollback_applied": False}
 
+        if tool == "delete_dir_recursive":
+            from sentientos.tools import tool_delete_dir_recursive
+            res = tool_delete_dir_recursive(rel_path, expected_manifest_hash=str(params.get("manifest_hash", "")))
+            if not res.get("success"):
+                self.orchestrator.auditor.record("exec_failed", worker, f"{ticket_id}: {res.get('error', '')}", risk="HIGH")
+                return {"status": "error", "error": str(res.get("error", "")), "result": res, "rollback_applied": False}
+            verified = self.orchestrator.auditor.verify_result("delete_dir_recursive", res)
+            if not verified:
+                self.orchestrator.auditor.record("exec_failed", worker, f"{ticket_id}: verification failed", risk="HIGH")
+                return {
+                    "status": "error",
+                    "error": f"Independent verification failed for delete_dir_recursive: '{rel_path}'",
+                    "result": res,
+                    "rollback_applied": False,
+                }
+            ok = True if evaluator is None else bool(evaluator(res))
+            if not ok:
+                self.orchestrator.auditor.record("exec_rolled_back", worker, ticket_id, risk="HIGH")
+                return {"status": "rolled_back", "result": res, "rollback_applied": False}
+            self.orchestrator.auditor.record("exec_ok", worker, ticket_id, risk="HIGH")
+            return {"status": "ok", "result": res, "rollback_applied": False}
+
         if tool == "delete_file":
             try:
                 resolved = security._resolve_safe(rel_path, check_extension=True, for_write=True)
@@ -1072,7 +1159,7 @@ class JarvisDaemon:
         tool = entry["tool"]
         params = entry["params"]
         worker = entry["worker"]
-        is_privileged = tool in ("delete_file", "delete_dir", "windows_delete_file", "windows_delete_dir", "windows_delete_tree", "folder_access")
+        is_privileged = tool in ("delete_file", "delete_dir", "delete_dir_recursive", "windows_delete_file", "windows_delete_dir", "windows_delete_tree", "folder_access")
 
         attempts = 0
         last_exec: Dict[str, Any] = {}

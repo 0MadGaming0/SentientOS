@@ -54,6 +54,7 @@ TOOL_REQUIRED_PARAMS: dict[str, set[str]] = {
     "patch_file": {"path", "old_text", "new_text"},
     "delete_file": {"path"},
     "delete_dir": {"path"},
+    "delete_dir_recursive": {"path"},
     "mkdir_scope": {"path"},
     "move_file": {"src", "dst"},
     "windows_mkdir": {"path", "scope"},
@@ -71,6 +72,7 @@ TOOL_PARAM_TYPES: dict[str, dict[str, type]] = {
     "patch_file": {"path": str, "old_text": str, "new_text": str},
     "delete_file": {"path": str},
     "delete_dir": {"path": str},
+    "delete_dir_recursive": {"path": str, "manifest_hash": str},
     "mkdir_scope": {"path": str},
     "move_file": {"src": str, "dst": str, "overwrite": bool},
     "windows_mkdir": {"path": str, "scope": str},
@@ -660,8 +662,101 @@ def _detect_external_destinations(text: str) -> list[str]:
     return dests
 
 
-def extract_delete_dir_targets(text: str) -> list[str]:
-    """Extract one or more directory targets from a delete-folder command."""
+def _split_delete_target_parts(body: str) -> list[str]:
+    """Split delete targets on commas and 'and' ONLY outside quotes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quote: Optional[str] = None
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if in_quote:
+            buf.append(ch)
+            if ch == in_quote and (i == 0 or body[i - 1] != "\\"):
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+            i += 1
+            continue
+        m_and = re.match(r"^\s+and\s+", body[i:], re.I)
+        if m_and:
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+            i += m_and.end()
+            continue
+        buf.append(ch)
+        i += 1
+    if in_quote is not None:
+        raise ValueError("Unclosed quote in folder deletion target list.")
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _strip_unquoted_label_words(text: str) -> str:
+    """Strip leading/trailing delete-folder label words without altering quoted names."""
+    s = text.strip()
+    if (s.startswith('"') and s.endswith('"') and len(s) >= 2) or (
+        s.startswith("'") and s.endswith("'") and len(s) >= 2
+    ):
+        return s[1:-1]
+    s = re.sub(r'^(?:the|empty)\s+', '', s, flags=re.I).strip()
+    s = re.sub(r'^(?:folders?|directories?|dirs?)\s+', '', s, flags=re.I).strip()
+    s = re.sub(r'^(?:named|called)\s+', '', s, flags=re.I).strip()
+    s = re.sub(r'\s+(?:empty\s+)?(?:folders?|directories?|dirs?)\s*$', '', s, flags=re.I).strip()
+    if (s.startswith('"') and s.endswith('"') and len(s) >= 2) or (
+        s.startswith("'") and s.endswith("'") and len(s) >= 2
+    ):
+        return s[1:-1]
+    return s.strip()
+
+
+def validate_delete_dir_target_list(targets: list[str]) -> Optional[str]:
+    """
+    Validate a list of workspace deletion targets.
+    Returns an error message if empty, ambiguous, duplicated, or overlapping.
+    """
+    if not targets:
+        return "No deletion targets specified."
+    seen: dict[str, str] = {}
+    normalized: list[tuple[str, str]] = []
+    ambiguous_names = {"all", "everything", "them", "these", "those", "it", "*"}
+    for raw in targets:
+        clean = raw.strip().strip("/")
+        if not clean or clean.lower() in ambiguous_names or "*" in clean or "?" in clean:
+            return f"Ambiguous deletion target rejected: '{raw}'."
+        key = clean.lower()
+        if key in seen:
+            return f"Duplicate deletion target rejected: '{raw}' (matches '{seen[key]}')."
+        seen[key] = raw
+        normalized.append((clean, key))
+    for i, (raw_a, key_a) in enumerate(normalized):
+        parts_a = [p for p in key_a.split("/") if p]
+        for j, (raw_b, key_b) in enumerate(normalized):
+            if i == j:
+                continue
+            parts_b = [p for p in key_b.split("/") if p]
+            if len(parts_a) < len(parts_b) and parts_b[: len(parts_a)] == parts_a:
+                return f"Overlapping ancestor/descendant targets rejected: '{raw_a}' and '{raw_b}'."
+    return None
+
+
+def extract_delete_dir_targets(text: str, *, preserve_duplicates: bool = False) -> list[str]:
+    """Extract one or more directory targets from a delete-folder command (quote-aware)."""
     body = text.strip().rstrip(".!?")
     body = re.sub(
         r'^\s*(?:please\s+)?(?:rmdir|delete|remove|rm)\s+',
@@ -675,18 +770,17 @@ def extract_delete_dir_targets(text: str) -> list[str]:
         body,
         flags=re.I,
     ).strip()
-    body = re.sub(r'\b(?:empty\s+)?(?:folders?|directories?|dirs?)\b', '', body, flags=re.I).strip()
-    body = re.sub(r'^(?:the|named|called)\s+', '', body, flags=re.I).strip()
 
-    raw_parts = re.split(r'\s*,\s*|\s+\band\b\s+', body, flags=re.I)
+    raw_parts = _split_delete_target_parts(body)
     targets: list[str] = []
     seen: set[str] = set()
     for part in raw_parts:
-        item = part.strip().strip("'\"")
-        item = re.sub(r'^(?:the|named|called)\s+', '', item, flags=re.I).strip()
+        item = _strip_unquoted_label_words(part)
         if not item:
             continue
-        if item not in seen:
+        if preserve_duplicates:
+            targets.append(item)
+        elif item not in seen:
             seen.add(item)
             targets.append(item)
     return targets
@@ -859,7 +953,19 @@ def _make_plan_delete_dir(text: str) -> TaskPlan:
                 f"Unsupported destination '{ext_dest}': deletion is restricted to the workspace and authorized Windows roots (desktop, downloads)."
             ),
         )
-    targets = extract_delete_dir_targets(text)
+    explicit_recursive = bool(re.search(r'\b(?:recursively|recursive|non-empty|with\s+its\s+contents|tree)\b', text, re.I))
+    explicit_plural = bool(re.search(r'\b(?:folders|directories|dirs)\b', text, re.I))
+    explicit_empty = bool(re.search(r'\bempty\b', text, re.I))
+    clean_text = re.sub(r'\b(?:recursively|recursive|with\s+its\s+contents)\b', '', text, flags=re.I).strip()
+    try:
+        targets = extract_delete_dir_targets(clean_text, preserve_duplicates=True)
+    except ValueError as exc:
+        return TaskPlan(
+            command="delete_dir_recursive",
+            steps=[],
+            understood=False,
+            rejection_reason=str(exc),
+        )
     if not targets:
         return TaskPlan(
             command="delete_dir",
@@ -867,17 +973,29 @@ def _make_plan_delete_dir(text: str) -> TaskPlan:
             understood=False,
             rejection_reason="Please specify one or more directory names to delete.",
         )
+    list_err = validate_delete_dir_target_list(targets)
+    if list_err:
+        return TaskPlan(
+            command="delete_dir_recursive" if (explicit_recursive or explicit_plural) else "delete_dir",
+            steps=[],
+            understood=False,
+            rejection_reason=list_err,
+        )
+    use_recursive = not explicit_empty and (explicit_recursive or (len(targets) > 1 and explicit_plural))
+    tool = "delete_dir_recursive" if use_recursive else "delete_dir"
+    label = "directory recursively" if use_recursive else "empty directory"
     steps = [
         TaskStep(
             i,
-            f"Delete empty directory: {target}",
-            "delete_dir",
+            f"Delete {label}: {target}",
+            tool,
             {"path": target},
             requires_approval=True,
+            depends_on=[i - 1] if (use_recursive and i > 1) else [],
         )
         for i, target in enumerate(targets, start=1)
     ]
-    return TaskPlan(command="delete_dir", steps=steps)
+    return TaskPlan(command=tool, steps=steps)
 
 
 def _sha256_text(text: str) -> str:
@@ -1118,6 +1236,226 @@ def _make_plan_project_scaffold(text: str) -> TaskPlan:
 
 # ── Public API ───────────────────────────────────────────────────────────────
 
+def _split_compound_clauses(text: str) -> list[str]:
+    """Split a compound instruction into ordered clauses without splitting inside quotes."""
+    clauses: list[str] = []
+    buf: list[str] = []
+    in_quote: Optional[str] = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote:
+            buf.append(ch)
+            if ch == in_quote and (i == 0 or text[i - 1] != "\\"):
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in (".", ";") and i + 1 < n and text[i + 1].isspace():
+            part = "".join(buf).strip()
+            if part:
+                clauses.append(part)
+            buf = []
+            i += 1
+            while i < n and text[i].isspace():
+                i += 1
+            continue
+        # Split on "and create/make/write" or "then create/make/write" outside quotes
+        m_conn = re.match(
+            r"^\s+(?:and\s+then|then|and)\s+(?=(?:inside\s+[\w\-./]+\s*,?\s*)?(?:create|make|write|add)\b)",
+            text[i:],
+            re.I,
+        )
+        if m_conn:
+            part = "".join(buf).strip()
+            if part:
+                clauses.append(part)
+            buf = []
+            i += m_conn.end()
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip().rstrip(".!?")
+    if tail:
+        clauses.append(tail)
+    return clauses
+
+
+def _parse_compound_workspace_goal(text: str) -> Optional[TaskPlan]:
+    """
+    Parse a multi-step workspace folder/file creation goal into a full
+    dependency-ordered TaskPlan.
+
+    Returns None when the input is not a multi-step workspace creation goal.
+    Returns TaskPlan(understood=False, ...) if it IS multi-step but any clause
+    cannot be parsed safely — never silently dropping later instructions.
+    """
+    if _detect_external_destination(text) is not None:
+        return None
+    if re.search(r"\bcontaining\b", text, re.I):
+        return None
+
+    # Count distinct creation actions outside quoted strings.
+    unquoted = re.sub(r"'[^']*'|\"[^\"]*\"", " ", text)
+    create_hits = re.findall(r"\b(?:create|make|write|add)\b", unquoted, re.I)
+    if len(create_hits) < 2:
+        return None
+
+    clauses = _split_compound_clauses(text)
+    if len(clauses) < 2:
+        return None
+
+    steps: list[TaskStep] = []
+    dir_step_by_path: dict[str, int] = {}
+    dir_path_by_leaf: dict[str, str] = {}
+    root_dir: Optional[str] = None
+    last_dir: Optional[str] = None
+
+    def _resolve_parent(clause_no_quotes: str) -> Optional[str]:
+        if re.search(r"\binside\s+it\b", clause_no_quotes, re.I):
+            return last_dir or root_dir
+        m_in = re.search(r"\binside\s+(?:the\s+)?(?:folder\s+)?([A-Za-z0-9_.\-/]+)\b", clause_no_quotes, re.I)
+        if m_in:
+            ref = m_in.group(1).strip().strip("/").rstrip(",.")
+            if ref.lower() in ("workspace", "the", "my"):
+                return None
+            if ref in dir_step_by_path:
+                return ref
+            if ref.lower() in dir_path_by_leaf:
+                return dir_path_by_leaf[ref.lower()]
+            return ref
+        return None
+
+    def _extract_quoted_content(clause: str) -> Optional[str]:
+        m_c = re.search(
+            r"(?:with\s+(?:exactly\s+)?(?:the\s+)?(?:content|text)\s+|(?:content|text)\s*:\s*)(['\"])(.*?)\1",
+            clause,
+            re.I | re.S,
+        )
+        if m_c:
+            val = m_c.group(2)
+            # Convert literal two-char \n escapes entered in CLI/HUD into newlines.
+            return val.replace("\\n", "\n")
+        m_raw = re.search(
+            r"(?:with\s+(?:exactly\s+)?(?:the\s+)?(?:content|text)\s+|(?:content|text)\s*:\s*)(.+)$",
+            clause,
+            re.I | re.S,
+        )
+        if m_raw:
+            return m_raw.group(1).strip().replace("\\n", "\n")
+        return None
+
+    for idx, clause in enumerate(clauses, start=1):
+        c_no_q = re.sub(r"'[^']*'|\"[^\"]*\"", " ", clause)
+        parent = _resolve_parent(c_no_q)
+
+        # File creation clause (check before folder because a file clause may say "inside <folder>")
+        m_file = re.search(
+            r"\b(?:create|make|write|add)\s+(?:a\s+)?(?:new\s+)?(?:file\s+(?:named|called)\s+|([A-Za-z0-9_.\-]+\.[A-Za-z0-9]+)\s+file\b|([A-Za-z0-9_.\-]+\.[A-Za-z0-9]+)\b)",
+            c_no_q,
+            re.I,
+        )
+        is_file_clause = bool(
+            re.search(r"\bfile\b", c_no_q, re.I)
+            and re.search(r"\b(?:create|make|write|add)\b", c_no_q, re.I)
+        )
+        if is_file_clause:
+            m_fname = (
+                re.search(r"\bfile\s+(?:named|called)\s+['\"]?([A-Za-z0-9_.\-/]+\.[A-Za-z0-9]+)['\"]?", c_no_q, re.I)
+                or re.search(r"\b([A-Za-z0-9_.\-]+\.[A-Za-z0-9]+)\s+file\b", c_no_q, re.I)
+                or re.search(r"\b(?:create|make|write|add)\s+(?:a\s+)?(?:new\s+)?['\"]?([A-Za-z0-9_.\-]+\.[A-Za-z0-9]+)['\"]?", c_no_q, re.I)
+            )
+            content = _extract_quoted_content(clause)
+            if not m_fname or content is None:
+                return TaskPlan(
+                    command="compound_goal",
+                    steps=[],
+                    understood=False,
+                    rejection_reason=(
+                        f"Could not safely parse compound file instruction #{idx}: '{clause}'. "
+                        "Refusing partial execution."
+                    ),
+                )
+            fname = m_fname.group(1).strip()
+            rel_path = f"{parent}/{fname}" if parent and "/" not in fname else fname
+            deps: list[int] = []
+            if parent and parent in dir_step_by_path:
+                deps.append(dir_step_by_path[parent])
+            elif "/" in rel_path:
+                par = rel_path.rsplit("/", 1)[0]
+                if par in dir_step_by_path:
+                    deps.append(dir_step_by_path[par])
+            steps.append(
+                TaskStep(
+                    step_id=len(steps) + 1,
+                    description=f"Create file: {rel_path}",
+                    tool="create_file",
+                    params={"path": rel_path, "content": content},
+                    requires_approval=True,
+                    depends_on=deps,
+                )
+            )
+            continue
+
+        # Folder creation clause
+        m_dir = (
+            re.search(r"\b(?:folder|directory|dir)\s+(?:named|called)\s+['\"]?([A-Za-z0-9_.\-]+)['\"]?", c_no_q, re.I)
+            or re.search(r"\b(?:create|make|add)\s+(?:a\s+)?(?:new\s+)?(?:project\s+)?['\"]?([A-Za-z0-9_.\-]+)['\"]?\s+(?:folder|directory|dir)\b", c_no_q, re.I)
+            or re.search(r"\b(?:create|make|add)\s+(?:a\s+)?(?:new\s+)?(?:project\s+)?(?:folder|directory|dir)\s+['\"]?([A-Za-z0-9_.\-]+)['\"]?", c_no_q, re.I)
+        )
+        if m_dir:
+            dname = m_dir.group(1).strip()
+            if dname.lower() in ("named", "called", "inside"):
+                return TaskPlan(
+                    command="compound_goal",
+                    steps=[],
+                    understood=False,
+                    rejection_reason=(
+                        f"Could not safely parse compound folder instruction #{idx}: '{clause}'. "
+                        "Refusing partial execution."
+                    ),
+                )
+            rel_dir = f"{parent}/{dname}" if parent and parent.lower() != dname.lower() else dname
+            deps = [dir_step_by_path[parent]] if parent and parent in dir_step_by_path else []
+            sid = len(steps) + 1
+            steps.append(
+                TaskStep(
+                    step_id=sid,
+                    description=f"Create folder: {rel_dir}",
+                    tool="mkdir_scope",
+                    params={"path": rel_dir},
+                    requires_approval=True,
+                    depends_on=deps,
+                )
+            )
+            dir_step_by_path[rel_dir] = sid
+            dir_path_by_leaf[dname.lower()] = rel_dir
+            if root_dir is None:
+                root_dir = rel_dir
+            last_dir = rel_dir
+            continue
+
+        # Any unparsed clause fails closed rather than silently dropping work.
+        return TaskPlan(
+            command="compound_goal",
+            steps=[],
+            understood=False,
+            rejection_reason=(
+                f"Could not safely parse compound instruction #{idx}: '{clause}'. "
+                "Refusing partial execution."
+            ),
+        )
+
+    if len(steps) < 2:
+        return None
+    return TaskPlan(command="compound_workspace_goal", steps=steps)
+
+
 def parse_command(text: str) -> TaskPlan:
     """
     Parse a natural-language command and return a TaskPlan.
@@ -1126,6 +1464,10 @@ def parse_command(text: str) -> TaskPlan:
     text = text.strip()
     if not text:
         return _make_plan_unknown("")
+
+    compound = _parse_compound_workspace_goal(text)
+    if compound is not None:
+        return _enrich_deterministic_plan(compound) if compound.understood else compound
 
     for pattern, handler in _PATTERNS:
         if pattern.search(text):

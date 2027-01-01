@@ -31,6 +31,7 @@ STATE_CHANGING_TOOLS: Set[str] = {
     "patch_file",
     "delete_file",
     "delete_dir",
+    "delete_dir_recursive",
     "mkdir_scope",
     "move_file",
     "clear_log",
@@ -63,6 +64,7 @@ TOOL_PARAM_SCHEMAS: Dict[str, Set[str]] = {
     "patch_file": {"path", "old_text", "new_text"},
     "delete_file": {"path"},
     "delete_dir": {"path"},
+    "delete_dir_recursive": {"path", "manifest_hash"},
     "mkdir_scope": {"path"},
     "move_file": {"src", "dst", "overwrite"},
     "windows_mkdir": {"path", "scope"},
@@ -362,6 +364,62 @@ def validate_delete_dir(
     return resolved
 
 
+def validate_delete_dir_recursive(
+    relative_path: str,
+    require_exists: bool = True,
+) -> Dict[str, Any]:
+    """
+    Validate a recursive workspace directory deletion target inside WORKSPACE_ROOT.
+    Builds a deterministic dry-run manifest without following symlinks and rejects
+    any symlink inside the tree, traversal, protected/root paths, or escapes.
+    """
+    import hashlib
+
+    resolved = validate_delete_dir(relative_path, require_exists=require_exists, require_empty=False)
+    ws_root = WORKSPACE_ROOT.resolve()
+    files: list[str] = []
+    dirs: list[str] = []
+
+    if resolved.exists():
+        for root, subdirs, filenames in os.walk(str(resolved), topdown=True, followlinks=False):
+            root_path = Path(root)
+            for name in sorted(subdirs):
+                entry = root_path / name
+                if entry.is_symlink():
+                    raise SecurityError(f"Symlink inside deletion target is not allowed: '{entry.relative_to(ws_root).as_posix()}'")
+                try:
+                    entry.resolve().relative_to(ws_root)
+                except ValueError:
+                    raise SecurityError(f"Directory inside deletion target escapes workspace: '{name}'")
+                dirs.append(entry.relative_to(ws_root).as_posix())
+            for name in sorted(filenames):
+                entry = root_path / name
+                if entry.is_symlink():
+                    raise SecurityError(f"Symlink file inside deletion target is not allowed: '{entry.relative_to(ws_root).as_posix()}'")
+                try:
+                    entry.resolve().relative_to(ws_root)
+                except ValueError:
+                    raise SecurityError(f"File inside deletion target escapes workspace: '{name}'")
+                files.append(entry.relative_to(ws_root).as_posix())
+
+    dirs.sort()
+    files.sort()
+    manifest_payload = json.dumps(
+        {"root": resolved.relative_to(ws_root).as_posix(), "dirs": dirs, "files": files},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    manifest_hash = hashlib.sha256(manifest_payload.encode("utf-8")).hexdigest()
+    return {
+        "resolved": resolved,
+        "target": resolved.relative_to(ws_root).as_posix(),
+        "files": files,
+        "dirs": dirs,
+        "total_entries": len(files) + len(dirs) + 1,
+        "manifest_hash": manifest_hash,
+    }
+
+
 def validate_create_file(relative_path: str, content: str) -> Path:
     resolved = _resolve_safe(relative_path, check_extension=True, for_write=True)
     filename = resolved.name
@@ -520,6 +578,11 @@ def authorize_tool_invocation(
             win_ad.validate_windows_delete_tree(str(params.get("path", "")), scope=scope)
             if not str(params.get("manifest_hash", "")).strip():
                 raise SecurityError("Execution denied: missing manifest_hash for windows_delete_tree.")
+
+    if tool_name == "delete_dir_recursive":
+        validate_delete_dir_recursive(str(params.get("path", "")), require_exists=True)
+        if not str(params.get("manifest_hash", "")).strip():
+            raise SecurityError("Execution denied: missing manifest_hash for delete_dir_recursive.")
 
     # Check if this tool changes state
     if tool_name in STATE_CHANGING_TOOLS:

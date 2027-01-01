@@ -193,7 +193,7 @@ def run_hud_loop(
                 }]
                 rejected_tasks = list(res.get("rejected_tasks") or [])
                 is_independent_multi = (len(queue) > 1 or bool(rejected_tasks)) and all(
-                    item.get("tool") == "delete_dir" for item in queue
+                    item.get("tool") in ("delete_dir", "delete_dir_recursive") for item in queue
                 )
                 outcomes = []
                 for rj in rejected_tasks:
