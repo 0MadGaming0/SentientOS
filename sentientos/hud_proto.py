@@ -25,6 +25,7 @@ class HUDState:
     current_task: str = ""
     completed_tasks: List[str] = field(default_factory=list)
     pending_tasks: List[str] = field(default_factory=list)
+    task_states: Dict[str, str] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     lifecycle_stage: str = "GOAL"
     observation: str = ""
@@ -33,6 +34,7 @@ class HUDState:
     rollback: str = "none"
     learning: str = ""
     input_mode: str = "text"
+    voice_transcript: str = ""
     pending_ticket_id: str = ""
     pending_risk: str = ""
     pending_operation: str = ""
@@ -46,6 +48,7 @@ def build_hud_state_from_result(
     goal_text: str,
     result: Dict[str, Any],
     input_mode: str = "text",
+    voice_transcript: str = "",
 ) -> HUDState:
     """Project a JarvisDaemon / lifecycle result into a HUDState snapshot."""
     status = str(result.get("status", "unknown"))
@@ -88,6 +91,10 @@ def build_hud_state_from_result(
         if isinstance(s, dict) and s.get("workflow_id")
     ]
 
+    summary = result.get("summary")
+    raw_states = summary.get("task_states") if isinstance(summary, dict) else {}
+    task_states = {f"#{k}": str(v) for k, v in sorted(raw_states.items())} if isinstance(raw_states, dict) else {}
+
     return HUDState(
         system_state="AWAITING_APPROVAL" if status == "pending_approval" else ("ONLINE" if status == "done" else status.upper()),
         current_goal=goal_text,
@@ -96,6 +103,7 @@ def build_hud_state_from_result(
         current_task=str(result.get("tool") or result.get("goal_id") or ""),
         completed_tasks=[str(result.get("goal_id", ""))] if status == "done" and result.get("goal_id") else [],
         pending_tasks=[str(t.get("ticket_id", "")) for t in pending_tickets] if status == "pending_approval" and pending_tickets else ([str(result.get("ticket_id", ""))] if status == "pending_approval" and result.get("ticket_id") else []),
+        task_states=task_states,
         errors=errors,
         lifecycle_stage=stage,
         observation=f"status={status}",
@@ -104,6 +112,7 @@ def build_hud_state_from_result(
         rollback=rollback,
         learning="recorded" if status in ("done", "rolled_back", "denied") else "pending",
         input_mode=input_mode,
+        voice_transcript=voice_transcript if input_mode == "voice" else "",
         pending_ticket_id=str(result.get("ticket_id", "")),
         pending_risk=str(result.get("risk", "")),
         pending_operation=str(result.get("tool", "")),
@@ -137,6 +146,11 @@ def render_hud_ansi(state: HUDState) -> str:
         f"{amber}=== SentientOS HUD :: {state.system_state} ==={reset}",
         f"Goal       : {state.current_goal or '(none)'}",
         f"Status     : {state.execution_status}  |  Input: {state.input_mode}",
+        *(
+            [f"Transcript : \"{state.voice_transcript}\""]
+            if state.voice_transcript
+            else []
+        ),
         f"Pipeline   : Planner -> Worker -> Verifier  (active: {state.active_agent})",
         f"Tasks      : done={len(state.completed_tasks)} pending={len(state.pending_tasks)} errors={len(state.errors)}",
         f"Lifecycle  : {_stage_bar(state.lifecycle_stage)}",
@@ -152,6 +166,9 @@ def render_hud_ansi(state: HUDState) -> str:
                 lines.append(f"  - {op}")
         if state.dry_run_diff:
             lines.append(f"{dim}Diff Preview:\n{state.dry_run_diff.strip()}{reset}")
+    if state.task_states:
+        dep_line = ", ".join(f"{k}={v}" for k, v in state.task_states.items())
+        lines.append(f"Deps       : {dep_line}")
     if state.workflow_suggestions:
         lines.append("Workflow suggestions (approval required to reuse):")
         for s in state.workflow_suggestions:
@@ -177,6 +194,8 @@ def render_hud_rich(state: HUDState) -> str:
     table.add_row("State", f"{state.system_state} ({state.execution_status})")
     table.add_row("Goal", state.current_goal or "(none)")
     table.add_row("Input", state.input_mode)
+    if state.voice_transcript:
+        table.add_row("Transcript", f"\"{state.voice_transcript}\"")
     table.add_row("Pipeline", f"Planner -> Worker -> Verifier  [active: {state.active_agent}]")
     table.add_row("Tasks", f"done={len(state.completed_tasks)} | pending={len(state.pending_tasks)} | errors={len(state.errors)}")
     table.add_row("Lifecycle", _stage_bar(state.lifecycle_stage))
@@ -201,6 +220,9 @@ def render_hud_rich(state: HUDState) -> str:
             sec_lines.append("Diff Preview:\n" + state.dry_run_diff.strip())
         console.print(Panel("\n".join(sec_lines), title="Security Approval Required", border_style="bright_yellow"))
 
+    if state.task_states:
+        dep_line = ", ".join(f"{k}={v}" for k, v in state.task_states.items())
+        console.print(Panel(dep_line, title="Task Dependencies", border_style="dim"))
     if state.workflow_suggestions:
         console.print(
             Panel(

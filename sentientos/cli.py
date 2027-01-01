@@ -58,6 +58,8 @@ def handle_line(daemon: JarvisDaemon, line: str) -> bool:
             _print_json(daemon.learn_preference(parts[1], parts[2], user_approved=True))
         elif cmd == "forget" and len(parts) >= 2:
             _print_json({"forgotten": daemon.forget_preference(parts[1])})
+        elif cmd == "cancel":
+            _print_json(daemon.cancel_active_goal())
         elif cmd == "goal" and len(parts) >= 2:
             goal_text = text.split(maxsplit=1)[1]
             _print_json(submit_via_voice_or_text(daemon, goal_text, source="text"))
@@ -65,11 +67,24 @@ def handle_line(daemon: JarvisDaemon, line: str) -> bool:
             adapter = VoiceAdapter()
             captured = adapter.push_to_talk()
             if captured.cancelled or not captured.confirmed:
-                _print_json({"status": "cancelled", "input_source": captured.source, "backend": captured.backend})
+                _print_json({
+                    "status": "cancelled",
+                    "input_source": captured.source,
+                    "backend": captured.backend,
+                    "error": captured.error,
+                })
+                adapter.speak_event("cancelled", async_mode=True)
             else:
+                adapter.speak_event("goal_received", async_mode=True)
                 res = submit_via_voice_or_text(daemon, captured.transcript, source=captured.source)
                 _print_json(res)
-                adapter.speak(f"Goal status: {res.get('status', 'unknown')}")
+                st = res.get("status", "unknown")
+                if st == "pending_approval":
+                    adapter.speak_event("approval_required", async_mode=True)
+                elif st == "done":
+                    adapter.speak_event("task_completed", async_mode=True)
+                else:
+                    adapter.speak_event("task_failed", async_mode=True)
         elif cmd in ("y", "yes", "n", "no") and daemon._pending:
             pending_ids = sorted(daemon._pending.keys())
             if len(pending_ids) == 1:
@@ -123,7 +138,16 @@ def run_hud_loop(
         if raw.lower() in ("quit", "exit"):
             return 0
         if raw.lower() == "status":
-            output_fn(json.dumps({"daemon": daemon.status(), "voice": adapter.status()}, indent=2, sort_keys=True, default=str))
+            output_fn(json.dumps({
+                "daemon": daemon.status(),
+                "interaction": daemon.get_interaction_state(),
+                "voice": adapter.status(),
+            }, indent=2, sort_keys=True, default=str))
+            continue
+        if raw.lower() == "cancel":
+            cancelled = daemon.cancel_active_goal()
+            adapter.speak_event("cancelled", async_mode=True)
+            output_fn(render_hud(build_hud_state_from_result("", cancelled, input_mode="text")))
             continue
 
         if raw.lower() in ("y", "yes", "n", "no") and daemon._pending:
@@ -135,20 +159,31 @@ def run_hud_loop(
             continue
 
         goal_text = raw
+        voice_transcript = ""
         if raw.lower() in ("voice", "ptt"):
             captured = adapter.push_to_talk()
             if captured.cancelled or not captured.confirmed:
-                output_fn("[hud] Voice goal cancelled.")
+                reason = f" ({captured.error})" if captured.error else ""
+                output_fn(f"[hud] Voice goal cancelled{reason}.")
+                adapter.speak_event("cancelled", async_mode=True)
                 continue
             goal_text = captured.transcript
             source = captured.source
+            voice_transcript = captured.transcript if source == "voice" else ""
 
         try:
+            adapter.speak_event("goal_received", async_mode=True)
             res = submit_via_voice_or_text(daemon, goal_text, source=source)
-            state = build_hud_state_from_result(goal_text, res, input_mode=source)
+            state = build_hud_state_from_result(
+                goal_text,
+                res,
+                input_mode=source,
+                voice_transcript=voice_transcript,
+            )
             output_fn(render_hud(state))
 
             if res.get("status") == "pending_approval" and res.get("ticket_id"):
+                adapter.speak_event("approval_required", async_mode=True)
                 queue = res.get("pending_tickets") or [{
                     "ticket_id": res["ticket_id"],
                     "risk": str(res.get("risk", "UNKNOWN")),
@@ -179,20 +214,31 @@ def run_hud_loop(
                         input_fn=input_fn,
                     )
                     if ok:
+                        adapter.speak_event("execution_started", async_mode=True)
                         daemon.approve(tid, actor="human", reason="hud_approved")
                         exec_res = daemon.exec_pending(tid)
                         outcomes.append(exec_res)
                         for next_item in exec_res.get("next_pending_tickets") or []:
                             if all(existing["ticket_id"] != next_item["ticket_id"] for existing in queue):
                                 queue.append(next_item)
-                        state = build_hud_state_from_result(goal_text, exec_res, input_mode=source)
+                        state = build_hud_state_from_result(
+                            goal_text,
+                            exec_res,
+                            input_mode=source,
+                            voice_transcript=voice_transcript,
+                        )
                         output_fn(render_hud(state))
                         if exec_res.get("status") != "done" and not is_independent_multi:
                             break
                     else:
                         denied = daemon.deny(tid, actor="human", reason="hud_denied")
                         outcomes.append({"status": "denied", **denied})
-                        state = build_hud_state_from_result(goal_text, {"status": "denied", **denied}, input_mode=source)
+                        state = build_hud_state_from_result(
+                            goal_text,
+                            {"status": "denied", **denied},
+                            input_mode=source,
+                            voice_transcript=voice_transcript,
+                        )
                         output_fn(render_hud(state))
                         if not is_independent_multi:
                             break
@@ -216,7 +262,12 @@ def run_hud_loop(
                         input_mode=source,
                     )
                     output_fn(render_hud(state))
-                adapter.speak(f"Goal status: {state.execution_status}")
+                if state.execution_status == "done":
+                    adapter.speak_event("task_completed", async_mode=True)
+                elif state.execution_status in ("rolled_back", "partial"):
+                    adapter.speak_event("recovery_started", async_mode=True)
+                else:
+                    adapter.speak_event("task_failed", async_mode=True)
         except (SecurityError, MemoryGovernanceError, ValueError) as exc:
             daemon.orchestrator.auditor.record("hud_error", "cli", str(exc), risk="LOW")
             state = build_hud_state_from_result(

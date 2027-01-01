@@ -9,6 +9,9 @@ verification, error backtracking, fresh-ticket retry, and rollback snapshots.
 from __future__ import annotations
 
 import re
+import threading
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -32,6 +35,41 @@ from sentientos.recovery import (
     record_recovery_memory,
     sanitize_error_text,
 )
+from sentientos.voice import parse_bound_confirmation
+
+
+@dataclass
+class InteractionState:
+    """Shared voice/text interaction snapshot isolated per goal submission."""
+
+    epoch: int = 0
+    goal_id: str = ""
+    goal_text: str = ""
+    input_mode: str = "text"
+    voice_transcript: str = ""
+    status: str = "ready"
+    task_ids: List[int] = field(default_factory=list)
+    pending_ticket_ids: List[str] = field(default_factory=list)
+    verification_status: str = "pending"
+    recovery_status: str = "none"
+    workflow_suggestions: List[Dict[str, Any]] = field(default_factory=list)
+    cancelled: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "epoch": self.epoch,
+            "goal_id": self.goal_id,
+            "goal_text": self.goal_text,
+            "input_mode": self.input_mode,
+            "voice_transcript": self.voice_transcript,
+            "status": self.status,
+            "task_ids": list(self.task_ids),
+            "pending_ticket_ids": list(self.pending_ticket_ids),
+            "verification_status": self.verification_status,
+            "recovery_status": self.recovery_status,
+            "workflow_suggestions": list(self.workflow_suggestions),
+            "cancelled": self.cancelled,
+        }
 
 _DELETE_RE = re.compile(r"^(?:delete|remove|rm)\s+(?:(file)\s+)?(.+?)\s*$", re.I)
 _DELETE_DIR_RE = re.compile(
@@ -180,7 +218,202 @@ class JarvisDaemon:
         self.workflows = workflows or WorkflowMemory(governed_memory=self.memory)
         self._pending: Dict[str, Dict[str, Any]] = {}
         self._coordinators: Dict[str, DependencyCoordinator] = {}
+        self._state_lock = threading.Lock()
+        self._interaction = InteractionState()
         self.bridge_frames: List[Dict[str, Any]] = []
+
+    def get_interaction_state(self) -> Dict[str, Any]:
+        with self._state_lock:
+            return self._interaction.to_dict()
+
+    def _invalidate_stale_pending_tickets(
+        self,
+        active_goal_id: str,
+        active_epoch: Optional[int] = None,
+        reason: str = "superseded_by_new_goal",
+    ) -> List[str]:
+        """Invalidate pending tickets belonging to any previous goal or interaction epoch."""
+        stale_ids = [
+            tid for tid, entry in list(self._pending.items())
+            if entry.get("goal_id") != active_goal_id
+            or (active_epoch is not None and entry.get("epoch") != active_epoch)
+        ]
+        invalidated: List[str] = []
+        for tid in stale_ids:
+            self._pending.pop(tid, None)
+            try:
+                self.orchestrator.tickets.deny(tid, actor="policy", reason=reason)
+            except security.SecurityError:
+                pass
+            invalidated.append(tid)
+        if invalidated:
+            self.orchestrator.auditor.record(
+                "stale_tickets_invalidated",
+                "policy",
+                f"new_goal={active_goal_id}:epoch={active_epoch}:invalidated={invalidated}",
+                risk="MED",
+            )
+        return invalidated
+
+    def _begin_interaction(
+        self,
+        goal_id: str,
+        goal_text: str,
+        input_mode: str,
+        voice_transcript: str,
+        session_id: str = "cli",
+    ) -> int:
+        with self._state_lock:
+            next_epoch = self._interaction.epoch + 1
+            self._interaction = InteractionState(
+                epoch=next_epoch,
+                goal_id=goal_id,
+                goal_text=goal_text,
+                input_mode=input_mode if input_mode in ("text", "voice") else "text",
+                voice_transcript=voice_transcript if input_mode == "voice" else "",
+                status="planning",
+            )
+        # Invalidate any leftover pending tickets from a previous goal or epoch
+        # (even if the new goal text is identical to the previous one).
+        self._invalidate_stale_pending_tickets(goal_id, active_epoch=next_epoch)
+        return next_epoch
+
+    def _update_interaction_from_result(
+        self,
+        epoch: int,
+        result: Dict[str, Any],
+        suggestions: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        with self._state_lock:
+            if self._interaction.epoch != epoch:
+                return
+            status = str(result.get("status", "unknown"))
+            self._interaction.status = status
+            summary = result.get("summary")
+            if isinstance(summary, dict) and isinstance(summary.get("task_states"), dict):
+                self._interaction.task_ids = sorted(int(k) for k in summary["task_states"].keys())
+            pending_tickets = result.get("pending_tickets") or []
+            if pending_tickets:
+                self._interaction.pending_ticket_ids = [
+                    str(t["ticket_id"]) for t in pending_tickets if isinstance(t, dict) and t.get("ticket_id")
+                ]
+            elif status == "pending_approval" and result.get("ticket_id"):
+                self._interaction.pending_ticket_ids = [str(result["ticket_id"])]
+            else:
+                self._interaction.pending_ticket_ids = []
+            self._interaction.verification_status = (
+                "passed" if status == "done" else ("pending" if status == "pending_approval" else "failed")
+            )
+            fc = result.get("failure_classification")
+            if isinstance(fc, dict) and fc.get("category"):
+                self._interaction.recovery_status = str(fc["category"])
+            elif status == "rolled_back":
+                self._interaction.recovery_status = "rolled_back"
+            if suggestions is not None:
+                self._interaction.workflow_suggestions = list(suggestions)
+
+    def cancel_active_goal(self, reason: str = "user_cancelled", actor: str = "human") -> Dict[str, Any]:
+        """Cancel the active goal and deny its pending tickets so nothing runs silently."""
+        denied_ids: List[str] = []
+        completed_task_ids: List[int] = []
+        with self._state_lock:
+            active_goal_id = self._interaction.goal_id
+            active_status = self._interaction.status
+            if active_status == "done":
+                return {
+                    "goal_id": active_goal_id,
+                    "status": "already_completed",
+                    "denied_tickets": [],
+                    "completed_tasks": list(self._interaction.task_ids),
+                    "partial_side_effects": bool(self._interaction.task_ids),
+                    "message": "Goal already completed before cancellation was requested.",
+                }
+            coord = self._coordinators.get(active_goal_id)
+            if coord is not None:
+                summary = coord.summary()
+                completed_task_ids = list(summary.get("completed_ids", []))
+            self._interaction.cancelled = True
+            self._interaction.status = "cancelled"
+            self._interaction.pending_ticket_ids = []
+            to_cancel = [
+                tid for tid, entry in self._pending.items()
+                if entry.get("goal_id") == active_goal_id
+            ]
+        for tid in to_cancel:
+            try:
+                self.orchestrator.tickets.deny(tid, actor=actor, reason=reason)
+            except security.SecurityError:
+                pass
+            self._pending.pop(tid, None)
+            denied_ids.append(tid)
+        self.orchestrator.auditor.record(
+            "goal_cancelled",
+            actor,
+            f"{active_goal_id}:denied={denied_ids}:completed={completed_task_ids}",
+            risk="LOW",
+        )
+        return {
+            "goal_id": active_goal_id,
+            "status": "cancelled",
+            "denied_tickets": denied_ids,
+            "completed_tasks": completed_task_ids,
+            "partial_side_effects": len(completed_task_ids) > 0,
+        }
+
+    def confirm_pending_voice(
+        self,
+        ticket_id: str,
+        utterance: str,
+        *,
+        expected_tool: str = "",
+        expected_target: str = "",
+        actor: str = "human",
+    ) -> Dict[str, Any]:
+        """
+        Validate a bound voice confirmation against a specific pending ticket.
+        Rejects ambiguous ('yes'), stale, expired, replayed, or mismatched utterances.
+        """
+        entry = self._pending.get(ticket_id)
+        if not entry:
+            raise security.SecurityError(f"Unknown or stale pending ticket: '{ticket_id}'.")
+
+        with self._state_lock:
+            active_goal_id = self._interaction.goal_id
+            active_cancelled = self._interaction.cancelled
+        if active_goal_id and entry.get("goal_id") != active_goal_id:
+            self._pending.pop(ticket_id, None)
+            raise security.SecurityError(f"Stale ticket '{ticket_id}' does not belong to active goal.")
+        if active_cancelled:
+            self._pending.pop(ticket_id, None)
+            raise security.SecurityError(f"Ticket '{ticket_id}' belongs to a cancelled goal.")
+
+        ticket = entry["ticket"]
+        if ticket.state != "PENDING":
+            raise security.SecurityError(f"Ticket '{ticket_id}' is not pending (state={ticket.state}).")
+        if time.time() > ticket.expires_at:
+            ticket.state = "EXPIRED"
+            self._pending.pop(ticket_id, None)
+            raise security.SecurityError(f"Ticket '{ticket_id}' has expired.")
+
+        tool = expected_tool or str(entry.get("tool", ""))
+        params = entry.get("params") or {}
+        target = expected_target or str(params.get("path") or params.get("dst") or "")
+
+        ok, action_or_reason = parse_bound_confirmation(
+            utterance=utterance,
+            expected_ticket_id=ticket_id,
+            expected_tool=tool,
+            expected_target=target,
+        )
+        if not ok:
+            self.orchestrator.auditor.record(
+                "voice_confirm_rejected", actor, f"{ticket_id}:{action_or_reason}", risk="MED"
+            )
+            raise security.SecurityError(f"Voice confirmation rejected ({action_or_reason}) for '{ticket_id}'.")
+
+        if action_or_reason == "approve":
+            return self.approve(ticket_id, actor=actor, reason="voice_bound_confirmed")
+        return self.deny(ticket_id, actor=actor, reason="voice_bound_denied")
 
     def _emit_frame(self, frame_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         frame = make_frame(frame_type, payload, seq=len(self.bridge_frames))
@@ -211,10 +444,18 @@ class JarvisDaemon:
         approver: Optional[Callable[[Any], bool]] = None,
         evaluator: Optional[Callable[[Dict[str, Any]], bool]] = None,
         max_retries: int = 1,
+        input_mode: str = "text",
+        voice_transcript: str = "",
     ) -> Dict[str, Any]:
         """Submit a natural-language goal through the governed daemon loop."""
         goal_hash = sha256_hex(goal_text)
         goal_id = f"g-{goal_hash[:8]}"
+        epoch = self._begin_interaction(
+            goal_id=goal_id,
+            goal_text=goal_text,
+            input_mode=input_mode,
+            voice_transcript=voice_transcript or (goal_text if input_mode == "voice" else ""),
+        )
         self._emit_frame(
             "goal",
             {
@@ -228,7 +469,7 @@ class JarvisDaemon:
         # Privileged HIGH-risk path: delete_dir / delete_file / folder_access
         priv_cmds = parse_privileged_commands(goal_text)
         if priv_cmds:
-            return self._handle_privileged_goals(
+            priv_res = self._handle_privileged_goals(
                 goal_id=goal_id,
                 goal_hash=goal_hash,
                 goal_text=goal_text,
@@ -237,6 +478,8 @@ class JarvisDaemon:
                 evaluator=evaluator,
                 max_retries=max_retries,
             )
+            self._update_interaction_from_result(epoch, priv_res, suggestions=[])
+            return priv_res
 
         # Standard Track A closed-loop path (unified DependencyCoordinator)
         if approver is None:
@@ -255,6 +498,8 @@ class JarvisDaemon:
                         "goal_id": goal_id,
                         "goal_hash": goal_hash,
                         "goal_text": goal_text,
+                        "session_id": session_id,
+                        "epoch": epoch,
                         "tool": step.tool,
                         "params": dict(step.params),
                         "worker": self.orchestrator.writer.name,
@@ -296,13 +541,16 @@ class JarvisDaemon:
                 }
                 if suggestions:
                     out_pending["workflow_suggestions"] = suggestions
+                self._update_interaction_from_result(epoch, out_pending, suggestions=suggestions)
                 return out_pending
             self.memory.put("task_state", goal_id, prop["status"])
             self.memory.put("episodic", goal_id, {"goal": goal_text, "status": prop["status"]})
             if suggestions:
                 prop["workflow_suggestions"] = suggestions
+            self._update_interaction_from_result(epoch, prop, suggestions=suggestions)
             return prop
 
+        suggestions = self.suggest_workflows(goal_text)
         result = run_closed_loop(
             goal_text=goal_text,
             orchestrator=self.orchestrator,
@@ -313,6 +561,9 @@ class JarvisDaemon:
             session_id=session_id,
             router=self.router,
         )
+        if suggestions:
+            result["workflow_suggestions"] = suggestions
+        self._update_interaction_from_result(epoch, result, suggestions=suggestions)
         return result
 
     def _precheck_privileged(self, tool: str, params: Dict[str, Any]) -> Optional[str]:
@@ -580,6 +831,21 @@ class JarvisDaemon:
         )
 
     def approve(self, ticket_id: str, actor: str = "human", reason: str = "approved") -> Dict[str, Any]:
+        entry = self._pending.get(ticket_id)
+        if entry is not None:
+            with self._state_lock:
+                active_goal_id = self._interaction.goal_id
+                active_epoch = self._interaction.epoch
+                active_cancelled = self._interaction.cancelled
+            if active_goal_id and (
+                entry.get("goal_id") != active_goal_id
+                or ("epoch" in entry and entry.get("epoch") != active_epoch)
+            ):
+                self._pending.pop(ticket_id, None)
+                raise security.SecurityError(f"Stale ticket '{ticket_id}' does not belong to active goal.")
+            if active_cancelled:
+                self._pending.pop(ticket_id, None)
+                raise security.SecurityError(f"Ticket '{ticket_id}' belongs to a cancelled goal.")
         t = self.orchestrator.tickets.approve(ticket_id, actor=actor, reason=reason)
         self._emit_frame(
             "ticket_decision",
@@ -778,6 +1044,28 @@ class JarvisDaemon:
         entry = self._pending.get(ticket_id)
         if entry is None:
             return {"status": "denied", "error": f"Fail-closed: unknown pending ticket '{ticket_id}'", "rollback_applied": False}
+
+        with self._state_lock:
+            active_goal_id = self._interaction.goal_id
+            active_epoch = self._interaction.epoch
+            active_cancelled = self._interaction.cancelled
+        if active_goal_id and (
+            entry.get("goal_id") != active_goal_id
+            or ("epoch" in entry and entry.get("epoch") != active_epoch)
+        ):
+            self._pending.pop(ticket_id, None)
+            return {
+                "status": "denied",
+                "error": f"Fail-closed: stale ticket '{ticket_id}' does not belong to active goal.",
+                "rollback_applied": False,
+            }
+        if active_cancelled:
+            self._pending.pop(ticket_id, None)
+            return {
+                "status": "denied",
+                "error": f"Fail-closed: ticket '{ticket_id}' belongs to a cancelled goal.",
+                "rollback_applied": False,
+            }
 
         goal_id = entry["goal_id"]
         goal_hash = entry["goal_hash"]
