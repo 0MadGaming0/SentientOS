@@ -6,8 +6,10 @@ global gdt_flush
 global idt_load
 global isr_stub_table
 global irq_stub_table
+global isr_page_fault
 
 extern exception_handler
+extern page_fault_handler
 extern irq_handler
 
 ; void gdt_flush(uint32_t gdt_ptr_addr)
@@ -124,6 +126,34 @@ isr_common_stub:
     popa
     add esp, 8                  ; pop int_no and err_code
     iret
+
+; Dedicated #PF (vector 14) entry: CPU already pushed the real error code.
+; Read CR2 immediately before any segment reload or C call.
+isr_page_fault:
+    push dword 14               ; vector number
+    pusha
+    push ds
+    push es
+    push fs
+    push gs
+
+    mov eax, cr2                ; capture faulting linear address immediately
+    push eax                    ; arg 2: uint32_t cr2
+
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+
+    lea eax, [esp + 4]          ; arg 1: const struct interrupt_frame *
+    push eax
+    call page_fault_handler
+    add esp, 8
+.halt:
+    cli
+    hlt
+    jmp .halt
 
 irq_common_stub:
     pusha

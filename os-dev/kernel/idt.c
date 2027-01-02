@@ -21,6 +21,7 @@ struct idt_ptr {
 extern void idt_load(uint32_t idt_ptr_addr);
 extern uint32_t isr_stub_table[32];
 extern uint32_t irq_stub_table[16];
+extern void isr_page_fault(void);
 
 static struct idt_entry g_idt[IDT_ENTRIES];
 static struct idt_ptr   g_idt_ptr;
@@ -118,6 +119,8 @@ void idt_init(void)
     for (i = 0; i < 32U; i++) {
         idt_set_gate((uint8_t)i, isr_stub_table[i], GDT_KERNEL_CODE_SEL, IDT_FLAG_INT_GATE);
     }
+    /* Dedicated #PF (vector 14) handler capturing CR2 immediately on entry. */
+    idt_set_gate(14U, (uint32_t)isr_page_fault, GDT_KERNEL_CODE_SEL, IDT_FLAG_INT_GATE);
     for (i = 0; i < 16U; i++) {
         idt_set_gate((uint8_t)(PIC_MASTER_OFFSET + i), irq_stub_table[i], GDT_KERNEL_CODE_SEL, IDT_FLAG_INT_GATE);
     }
@@ -141,6 +144,47 @@ void exception_handler(const struct interrupt_frame *frame)
     log_both(" eip=");
     log_hex32(frame != 0 ? frame->eip : 0U);
     log_both("\n[HALT] Fatal CPU exception. System halted safely.\n");
+
+    for (;;) {
+        __asm__ volatile ("cli; hlt");
+    }
+}
+
+void page_fault_handler(const struct interrupt_frame *frame, uint32_t cr2)
+{
+    uint32_t err = (frame != 0) ? frame->err_code : 0U;
+    uint32_t eip = (frame != 0) ? frame->eip : 0U;
+    uint32_t cs  = (frame != 0) ? frame->cs : 0U;
+
+    vga_set_color(VGA_COLOR_AMBER);
+    log_both("\n[PAGE FAULT] vector=14 (#PF)\n");
+    log_both("  cr2=");
+    log_hex32(cr2);
+    log_both(" err=");
+    log_hex32(err);
+    log_both("\n  eip=");
+    log_hex32(eip);
+    log_both(" cs=");
+    log_hex32(cs);
+    log_both("\n  cause=");
+    log_both((err & (1U << 0)) ? "protection-violation" : "non-present");
+    log_both(" access=");
+    log_both((err & (1U << 1)) ? "write" : "read");
+    log_both(" privilege=");
+    log_both((err & (1U << 2)) ? "user" : "supervisor");
+    log_both("\n  rsvd=");
+    log_both((err & (1U << 3)) ? "yes" : "no");
+    log_both(" fetch=");
+    log_both((err & (1U << 4)) ? "yes" : "no");
+    log_both(" pk=");
+    log_both((err & (1U << 5)) ? "set(unsupported)" : "clear(n/a)");
+    log_both(" ss=");
+    log_both((err & (1U << 6)) ? "set(unsupported)" : "clear(n/a)");
+    if ((err & 0xFFFFFF80U) != 0U) {
+        log_both(" upper_rsvd=");
+        log_hex32(err & 0xFFFFFF80U);
+    }
+    log_both("\n[HALT] Fatal page fault. System halted safely.\n");
 
     for (;;) {
         __asm__ volatile ("cli; hlt");

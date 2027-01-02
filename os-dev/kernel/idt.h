@@ -30,6 +30,7 @@ void idt_init(void);
 void idt_set_gate(uint8_t vector, uint32_t handler, uint16_t selector, uint8_t flags);
 
 void exception_handler(const struct interrupt_frame *frame);
+void page_fault_handler(const struct interrupt_frame *frame, uint32_t cr2);
 void irq_handler(const struct interrupt_frame *frame);
 
 #endif /* SENTIENTOS_IDT_H */
